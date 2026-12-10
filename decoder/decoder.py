@@ -338,6 +338,24 @@ class Decoder():
         self.checkpoint_metadata = {}
         # CPU histories/results remain available for plotting.
 
+    def set_data_metadata(self, *, source_range, dataset, tokenizer,
+                          preprocessing=None, packing=None, prepared_dataset=None):
+        """Register the data recipe for subsequent full checkpoints.
+
+        Source rows describe the selected range, not committed training progress.
+        Register after reset_weights(), and again for each new-data range.
+        Existing checkpoints without this information cannot infer source offsets.
+        """
+        for key in ('start_row', 'row_count'):
+            value = source_range.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f'source_range.{key} must be a nonnegative integer')
+        metadata = dict(getattr(self, 'checkpoint_metadata', {}))
+        metadata.update(source_range=source_range, dataset=dataset, tokenizer=tokenizer,
+                        preprocessing=preprocessing or {}, packing=packing or {},
+                        prepared_dataset=prepared_dataset or {})
+        self.checkpoint_metadata = cpu_snapshot(metadata)
+
     def save_checkpoint(self, name=None, *, checkpoint=True, metadata=None):
         """Atomically save full training state, or a plain weights-only state dict.
 
@@ -377,14 +395,13 @@ class Decoder():
             rng_state=rng_state(self.device), seed=self.seed,
             model_training=self.decoder_model.training,
             environment=dict(torch_version=str(torch.__version__), device=str(self.device)),
-            metadata=(metadata if metadata is not None else getattr(self, 'checkpoint_metadata', {})),
+            metadata={**getattr(self, 'checkpoint_metadata', {}), **(metadata or {})},
             data_resume_note='Resume supports deterministic map-style loaders with num_workers=0 '
                              'and standard/resumable samplers or fixed batch lists. Preserve data identity; '
                              'streaming, worker prefetch, and custom sampler restoration are unsupported.',
         )
         path = atomic_save(cpu_snapshot(payload), name)
-        if metadata is not None:
-            self.checkpoint_metadata = cpu_snapshot(metadata)
+        self.checkpoint_metadata = cpu_snapshot(payload['metadata'])
         return path
 
     def load_weights(self, path):

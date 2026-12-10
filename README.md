@@ -764,3 +764,37 @@ The 20G setting is a per-client allocation ceiling, not a reservation or compute
 partition. No active-thread limit is set. This script does not start/stop MPS,
 change GPU configuration, or save checkpoints. Local verification covers CLI and
 syntax only; CUDA/MPS execution requires the GPU host.
+
+### Saving source progress and data provenance
+
+`Decoder.set_data_metadata(...)` registers a data recipe for every subsequent
+full checkpoint. Call it after `reset_weights()` (which clears metadata), and
+update it when selecting a new source range:
+
+```python
+model.set_data_metadata(
+    source_range={"start_row": start_row, "row_count": len(train_data)},
+    dataset={"repo": "HuggingFaceFW/fineweb", "config": "CC-MAIN-2013-20",
+             "split": "train", "revision": dataset_commit},
+    tokenizer={"encoding": tokenizer.name, "library": "tiktoken",
+               "library_version": tiktoken_version},
+    preprocessing={"document_shuffle_seed": 123},
+    packing={"schema_version": 2, "context_length": context_length},
+    prepared_dataset={"fingerprint": tokenized_train._fingerprint},
+)
+model.save_checkpoint("run.pth")
+```
+
+These fields live under `metadata`. Custom `save_checkpoint(metadata=...)`
+fields merge with registered fields (explicit keys override). `resume()` retains
+them. Tokenizer metadata identifies the tokenizer; custom tokenizer assets must
+also be preserved separately. Existing scored-token counters remain under
+`training_state`; source rows are not token counts.
+
+For a completed epoch, the next source range starts at `start_row + row_count`.
+For an interrupted epoch, rebuild the same range and use ordinary `resume()`;
+the sampler cursor restores committed progress within the packed dataset.
+Source-range metadata alone does not establish that all selected rows were
+trained. Older checkpoints cannot reconstruct missing source offsets.
+`train_gpt.ipynb` demonstrates pinned source loading and this continuation flow;
+set `CHECKPOINT_PATH` to continue a saved run.

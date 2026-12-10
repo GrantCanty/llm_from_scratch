@@ -77,6 +77,27 @@ class CheckpointTests(unittest.TestCase):
                 torch.testing.assert_close(p, q, rtol=0, atol=0)
             decoder.cleanup_memory(empty_cache=False)
 
+    def test_data_metadata_is_snapshotted_and_preserved_with_custom_metadata(self):
+        decoder = self.make_decoder()
+        self.train(decoder)
+        source = dict(start_row=120, row_count=30)
+        decoder.set_data_metadata(
+            source_range=source, dataset={'revision': 'fixed'},
+            tokenizer={'encoding': 'gpt2'}, packing={'context_length': 3})
+        source['start_row'] = 999
+        with tempfile.TemporaryDirectory() as directory:
+            path = decoder.save_checkpoint(Path(directory) / 'data', metadata={'note': 'test'})
+            payload = torch.load(path, weights_only=True)
+            self.assertEqual(payload['metadata']['source_range'],
+                             dict(start_row=120, row_count=30))
+            self.assertEqual(payload['metadata']['note'], 'test')
+            path = decoder.save_checkpoint(Path(directory) / 'again')
+            self.assertEqual(torch.load(path, weights_only=True)['metadata'], payload['metadata'])
+        for invalid in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                decoder.set_data_metadata(source_range={'start_row': invalid, 'row_count': 3},
+                                          dataset={}, tokenizer={})
+
     def test_weights_only_before_training_and_after_cleanup(self):
         decoder = self.make_decoder()
         with tempfile.TemporaryDirectory() as directory:
