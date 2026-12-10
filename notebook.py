@@ -78,6 +78,7 @@ def _(code_repo):
     from decoder.training_session import (
         continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run,
     )
+    from decoder.source_cache import load_cached_source
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
@@ -85,7 +86,7 @@ def _(code_repo):
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
-        evaluate_split, write_run_metrics, upload_run,
+        evaluate_split, write_run_metrics, upload_run, load_cached_source,
     )
 
 
@@ -101,7 +102,8 @@ def _(mo):
 
     Source rows give an approximate token budget. The prepared-data summary
     below shows the actual scored tokens. Cached preparation is reused when
-    available. Accept the setup to automatically prepare data, train, evaluate,
+    available. Source Parquet shards are shared across models and row ranges;
+    larger requests download only additional needed shards. Accept the setup to automatically prepare data, train, evaluate,
     save metrics and upload the run.
     """)
     return
@@ -269,6 +271,11 @@ def _(
             "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None
         saved_loader_specs = None
+    # Older checkpoints retain their original source fingerprints for recovery.
+    data_recipe.setdefault("source_cache", {"train": 0, "validation": 0} if model_path else
+                           {"train": 1, "validation": 1})
+    if new_data:
+        data_recipe["source_cache"]["train"] = 1
     run_plan = {"recipe": data_recipe, "model_path": model_path, "new_data": new_data,
                 "config": model_config, "training": training_config,
                 "cache_dir": _settings["cache_dir"], "output_dir": _settings["output_dir"],
@@ -317,11 +324,15 @@ def _(ByteTokenizer, PACKING_SCHEMA_VERSION, run_plan, tiktoken, version):
 
 
 @app.cell
-def _(Path, datasets, recipe, run_plan, source_text_rows):
+def _(Path, datasets, load_cached_source, recipe, run_plan, source_text_rows):
     cache_root = Path(run_plan["cache_dir"]).expanduser()
     cache_root.mkdir(parents=True, exist_ok=True)
 
-    def load_source(spec, start_row, row_count, text_column):
+    def load_source(spec, start_row, row_count, text_column, cached):
+        if cached:
+            return load_cached_source(spec, cache_root=cache_root, start_row=start_row,
+                                      row_count=row_count, text_column=text_column)
+        # Preserve exact legacy generator fingerprints for older checkpoints.
         return datasets.Dataset.from_generator(
             source_text_rows,
             features=datasets.Features({text_column: datasets.Value("large_string")}),
@@ -331,9 +342,11 @@ def _(Path, datasets, recipe, run_plan, source_text_rows):
         )
 
     train_data = load_source(recipe["dataset"], **recipe["source_range"],
-                             text_column=recipe["preprocessing"]["text_column"])
+                             text_column=recipe["preprocessing"]["text_column"],
+                             cached=recipe["source_cache"]["train"])
     val_data = load_source(recipe["validation"], 0, recipe["validation"]["row_count"],
-                           recipe["validation"]["text_column"])
+                           recipe["validation"]["text_column"],
+                           cached=recipe["source_cache"]["validation"])
     if not run_plan["new_data"] and run_plan["model_path"] and len(train_data) != recipe["source_range"]["row_count"]:
         raise ValueError("Recreated source range has a different document count")
     if not len(train_data) or not len(val_data):
@@ -653,7 +666,7 @@ def _(final_report, model, mo, train_results):
 @app.cell
 def _(
     CausalLMCollator, DataLoader, cache_root, checkpoint_path, code_revision,
-    datasets, evaluate_split, hf_api, hf_token, metrics_path, mo, model,
+    evaluate_split, hf_api, load_cached_source, metrics_path, mo, model,
     pack_dataset, recipe, run_id, tokenizer, val_data, val_loader, write_run_metrics,
 ):
     # Automatically evaluate validation and held-out test data after training.
@@ -662,10 +675,10 @@ def _(
         "revision": hf_api.dataset_info("PleIAs/common_corpus").sha,
         "language": "English", "row_count": 60_000, "text_column": "text",
     }
-    _stream = datasets.load_dataset(_spec["repo"], _spec["config"], split=_spec["split"],
-                                    revision=_spec["revision"], streaming=True, token=hf_token)
-    _stream = _stream.filter(lambda row: row["language"] == _spec["language"])
-    _test_data = datasets.Dataset.from_list(list(_stream.take(_spec["row_count"])))
+    _test_data = load_cached_source(
+        _spec, cache_root=cache_root, row_count=_spec["row_count"],
+        text_column=_spec["text_column"], filters={"language": _spec["language"]},
+    )
     _packing = recipe["packing"]
     _packed = pack_dataset(_test_data, tokenizer, _packing["context_length"],
         eot_id=_packing["eot_id"], text_column=_spec["text_column"],

@@ -864,11 +864,32 @@ models always use FA4.
    `metrics.json`. The token needs write access to that existing repository.
    If upload fails, rerun only the upload cell; local artifacts remain available.
 
-Keep `.training-cache` on persistent storage to reuse downloaded source chunks
-and packed datasets. Missing caches are rebuilt from the pinned source recipe.
-Training resume still validates dataset fingerprints and loader configuration;
-it never bypasses a mismatch. Existing prepared caches from other notebook
-implementations may have different fingerprints, even for the same text.
+Keep `/marimo/.training-cache` on persistent storage. New runs share a cache of
+whole Parquet source shards, keyed by repository/configuration/split and immutable
+revision. The dataset builder's original shard order is retained. A request for
+150k rows downloads only the shards needed to supply them. A later request for
+300k rows reuses those files and downloads additional shards only if needed.
+Different offsets, language filters, tokenizers and packing settings reuse the
+same raw shard downloads. Training, validation and English-filtered test data all
+use this cache. Source rows are read locally in batches; only selected text is
+materialized as disk-backed Arrow ranges. Larger requests may download extra
+rows because the cache stores complete source shards.
+
+Exact row ranges and packed datasets are cached too. Existing cached ranges
+can load without network requests; overlapping ranges use cached shard files
+without remote HEAD requests. Each model retains its own source offset and
+committed sampler cursor: downloading or preparing data never marks it trained.
+Pinned revisions keep data identity stable across runs. Cache growth does not
+change previous range fingerprints. An interrupted download can be retried
+without discarding earlier completed ranges or shards. Local shard storage can
+outlive a Molab session only if its filesystem/persistent volume retains it.
+
+Checkpoints created before shared caching retain the old training/validation
+preparation path to preserve their original fingerprints; their existing exact
+range caches still work. After a completed legacy epoch, new training ranges
+use shared shards, while validation retains its original layout for compatibility.
+Test evaluation uses shared shards for all runs. Training resume still validates
+dataset fingerprints and loader configuration; it never bypasses a mismatch.
 
 Legacy checkpoints can supply missing provenance through the JSON input using
 actual original values (including validation source revision and row count).

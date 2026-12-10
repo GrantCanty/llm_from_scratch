@@ -189,19 +189,17 @@ class RunArtifactsTests(unittest.TestCase):
         model.checkpoint_metadata = {'test': spec, 'bpb_eval': {'rows': 1}}
         recipe = dict(validation=spec, packing=dict(context_length=3, eot_id=256),
                       loading=dict(validation_batch_size=2))
-        stream = SimpleNamespace(filter=lambda fn: SimpleNamespace(
-            take=lambda count: [{'text': 'Hi', 'language': 'English'},
-                                {'text': 'Ok', 'language': 'English'}]))
         fake_mo = Mock()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             kwargs = dict(CausalLMCollator=CausalLMCollator, DataLoader=DataLoader,
                 cache_root=root, checkpoint_path=str(root / 'model.pth'), code_revision='code-sha',
-                datasets=datasets, evaluate_split=evaluate_split, hf_api=Mock(), hf_token=None,
+                evaluate_split=evaluate_split, hf_api=Mock(),
+                load_cached_source=Mock(return_value=raw),
                 metrics_path=str(root / 'metrics.json'), mo=fake_mo, model=model,
                 pack_dataset=pack_dataset, recipe=recipe, run_id='date-time-UTC', tokenizer=tokenizer,
                 val_data=raw, val_loader=fixture.loaders()[1], write_run_metrics=write_run_metrics)
-            with patch('datasets.load_dataset', return_value=stream):
+            with patch('datasets.load_dataset', side_effect=AssertionError('Use the shared source cache')):
                 report, = cell_with('evaluate_split')(**kwargs)
             self.assertEqual(report['status'], 'evaluated')
             self.assertIn('validation', report['summary'])
