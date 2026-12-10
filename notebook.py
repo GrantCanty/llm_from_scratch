@@ -643,18 +643,21 @@ def _(
                 bpb_eval=_bpb, on_evaluation=_checkpointer,
                 checkpoint_lr_milestones=_policy["lr_milestones"], **run_plan["training"])
     finally:
-        # Also retain the current source recipe on a safely interrupted run.
-        if model.training_state:
-            model.checkpoint_metadata.update(deepcopy(_recipe))
-            if model.training_state.get("checkpoint_safe"):
-                model.save_checkpoint(checkpoint_path)
-                write_run_metrics(model, metrics_path, run_id=run_id,
-                    status="training_complete" if model.training_state.get("epoch_complete") else "interrupted",
-                    code_revision=code_revision)
-                _checkpointer.flush_uploads(model)
-                print(f"Full checkpoint and metrics saved: {run_directory}")
-            else:
-                print("Update was interrupted before a safe boundary. Resume the previous checkpoint.")
+        try:
+            # Also retain the current source recipe on a safely interrupted run.
+            if model.training_state:
+                model.checkpoint_metadata.update(deepcopy(_recipe))
+                if model.training_state.get("checkpoint_safe"):
+                    model.save_checkpoint(checkpoint_path)
+                    write_run_metrics(model, metrics_path, run_id=run_id,
+                        status="training_complete" if model.training_state.get("epoch_complete") else "interrupted",
+                        code_revision=code_revision)
+                    print(f"Full checkpoint and metrics saved: {run_directory}")
+                else:
+                    print("Update was interrupted before a safe boundary. Resume the previous checkpoint.")
+        finally:
+            # Uploads overlap optimizer updates; only session exit waits for them.
+            _checkpointer.close(model)
     mo.md(f"Training finished. Full checkpoint: `{checkpoint_path}`")
     return checkpoint_path, metrics_path, model, run_directory, run_id, train_results
 

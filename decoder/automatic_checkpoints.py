@@ -1,4 +1,5 @@
 """Evaluation-triggered full checkpoints, independent of the LR schedule."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from numbers import Integral
 from pathlib import Path
@@ -20,34 +21,79 @@ class AutomaticCheckpointer:
         self.every_evals, self.keep_recovery = every_evals, keep_recovery
         self.metadata, self.code_revision = deepcopy(metadata or {}), code_revision
         self.api, self.repo_id = api, repo_id
+        self._executor = None
+        self._uploads = {}
 
-    def flush_uploads(self, decoder):
-        """Best-effort retry of locally saved snapshots; upload errors don't abort training."""
-        state = decoder.training_state.get('automatic_checkpointing', {})
-        pending = state.get('pending_uploads', [])
+    def _collect_uploads(self, decoder, *, wait=False):
+        # Only the training/notebook thread mutates checkpoint state. The upload
+        # worker receives immutable file paths and never reads model tensors.
+        pending = (getattr(decoder, 'training_state', None) or {}).get('automatic_checkpointing', {}).get('pending_uploads', [])
+        for name, future in list(self._uploads.items()):
+            if not wait and not future.done():
+                continue
+            try:
+                future.result()
+            except Exception as exc:
+                print(f'Checkpoint upload failed ({type(exc).__name__}); local snapshot retained at '
+                      f'{self.directory / "checkpoints" / name}')
+            else:
+                pending[:] = [item for item in pending
+                              if not (item['run_id'] == self.run_id and item['name'] == name)]
+            del self._uploads[name]
+
+    def _prune_recoveries(self, decoder):
+        state = (getattr(decoder, 'training_state', None) or {}).get('automatic_checkpointing', {})
+        saved = state.get('saved', [])
+        pending = {item['name'] for item in state.get('pending_uploads', [])
+                   if item['run_id'] == self.run_id}
+        recoveries = [row for row in saved if row['run_id'] == self.run_id and row['kind'] == 'recovery']
+        expired = [row for row in recoveries[:-self.keep_recovery] if row['name'] not in pending]
+        for old in expired:
+            folder = self.directory / 'checkpoints' / old['name']
+            if folder.parent.resolve() == (self.directory / 'checkpoints').resolve() and folder.is_dir():
+                shutil.rmtree(folder)
+        state['saved'] = [row for row in saved if row not in expired]
+
+    def flush_uploads(self, decoder, *, wait=False):
+        """Queue retries without blocking; wait=True drains the queue at session end."""
         if self.api is None:
+            self._prune_recoveries(decoder)
             return
+        self._collect_uploads(decoder)
+        pending = (getattr(decoder, 'training_state', None) or {}).get('automatic_checkpointing', {}).get('pending_uploads', [])
         for item in list(pending):
-            if item['run_id'] != self.run_id:
+            if item['run_id'] != self.run_id or item['name'] in self._uploads:
                 continue
             name = item['name']
             if Path(name).name != name or name in ('.', '..'):
                 raise ValueError('Invalid automatic checkpoint folder name')
             folder = self.directory / 'checkpoints' / name
-            try:
-                self.api.upload_folder(
-                    repo_id=self.repo_id, repo_type='model', folder_path=str(folder),
-                    path_in_repo=f"{self.run_id}/checkpoints/{item['name']}",
-                    allow_patterns=['model.pth', 'metrics.json'],
-                    commit_message=f"Automatic checkpoint {self.run_id}/{item['name']}",
-                )
-            except Exception as exc:
-                print(f'Checkpoint upload failed ({type(exc).__name__}); local snapshot retained at {folder}')
-            else:
-                pending.remove(item)
+            if self._executor is None:
+                # Serialize Hub commits and bound simultaneous uploads to one.
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='checkpoint-upload')
+            self._uploads[name] = self._executor.submit(
+                self.api.upload_folder,
+                repo_id=self.repo_id, repo_type='model', folder_path=str(folder),
+                path_in_repo=f'{self.run_id}/checkpoints/{name}',
+                allow_patterns=['model.pth', 'metrics.json'],
+                commit_message=f'Automatic checkpoint {self.run_id}/{name}',
+            )
+        if wait:
+            self._collect_uploads(decoder, wait=True)
+        self._prune_recoveries(decoder)
+
+    def close(self, decoder):
+        """Wait for background uploads and release the worker, even after training fails."""
+        try:
+            self.flush_uploads(decoder, wait=True)
+        finally:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
 
     def __call__(self, decoder, event):
         state = decoder.training_state.setdefault('automatic_checkpointing', {})
+        self._collect_uploads(decoder)
         periodic = (self.every_evals > 0 and event['evaluation'] % self.every_evals == 0
                     and state.get('last_recovery_evaluation') != event['evaluation'])
         milestones = [reason for reason in event['reasons'] if reason in ('first_peak', 'last_peak', 'first_cooldown')]
@@ -65,12 +111,7 @@ class AutomaticCheckpointer:
         if periodic:
             state['last_recovery_evaluation'] = event['evaluation']
         saved = [*existing, item]
-        recoveries = [row for row in saved if row['run_id'] == self.run_id and row['kind'] == 'recovery']
-        expired = recoveries[:-self.keep_recovery]
-        # Never discard a recovery snapshot while its upload is still pending.
-        pending_names = {row['name'] for row in state.get('pending_uploads', [])}
-        expired = [row for row in expired if row['name'] not in pending_names]
-        state['saved'] = [row for row in saved if row not in expired]
+        state['saved'] = saved
         state.setdefault('pending_uploads', [])
         if self.api is not None:
             state['pending_uploads'].append({'run_id': self.run_id, 'name': name})
@@ -86,7 +127,3 @@ class AutomaticCheckpointer:
             raise
         print(f"Automatic checkpoint: {folder} ({', '.join(milestones) if milestones else 'recovery'})")
         self.flush_uploads(decoder)
-        for old in expired:
-            old_folder = self.directory / 'checkpoints' / old['name']
-            if old_folder.parent.resolve() == (self.directory / 'checkpoints').resolve() and old_folder.is_dir():
-                shutil.rmtree(old_folder)

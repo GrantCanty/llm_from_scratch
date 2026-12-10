@@ -118,10 +118,11 @@ class AutomaticCheckpointTests(unittest.TestCase):
                                            api=api, repo_id='owner/model')
             model = self.make_decoder()
             model.train(*self.loaders(), 1, max_updates=1, on_evaluation=writer)
+            writer.flush_uploads(model, wait=True)
             self.assertTrue(list((Path(directory)/'checkpoints').glob('*/model.pth')))
             self.assertEqual(len(model.training_state['automatic_checkpointing']['pending_uploads']), 1)
             api.upload_folder.side_effect = None
-            writer.flush_uploads(model)
+            writer.close(model)
             self.assertEqual(model.training_state['automatic_checkpointing']['pending_uploads'], [])
             self.assertTrue(api.upload_folder.call_args.kwargs['path_in_repo'].startswith('timestamp/checkpoints/'))
 
@@ -185,3 +186,39 @@ class AutomaticCheckpointTests(unittest.TestCase):
                             checkpoint_lr_milestones=True)
             for key, value in baseline.decoder_model.state_dict().items():
                 torch.testing.assert_close(value, restored.decoder_model.state_dict()[key], rtol=0, atol=0)
+
+    def test_slow_upload_does_not_block_training_or_delete_in_flight_files(self):
+        import threading
+        started = threading.Event()
+        release = threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            def upload(**kwargs):
+                folder = Path(kwargs['folder_path'])
+                before = (folder / 'model.pth').read_bytes()
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError('Background upload was not released by the test')
+                self.assertEqual((folder / 'model.pth').read_bytes(), before)
+                self.assertTrue((folder / 'metrics.json').exists())
+
+            api = Mock()
+            api.upload_folder.side_effect = upload
+            writer = AutomaticCheckpointer(directory, run_id='run', every_evals=1,
+                keep_recovery=1, api=api, repo_id='owner/model')
+            model = self.make_decoder()
+            try:
+                model.train(*self.loaders(), 1, max_updates=4, eval_freq=1, on_evaluation=writer)
+                self.assertTrue(started.wait(1))
+                self.assertEqual(model.training_state['updates'], 4)
+                # The first upload is still blocked, but all four updates and
+                # local snapshots have completed. Retention protects each file.
+                self.assertFalse(release.is_set())
+                self.assertEqual(len(model.training_state['automatic_checkpointing']['pending_uploads']), 4)
+                self.assertEqual(len(list((Path(directory)/'checkpoints').iterdir())), 4)
+            finally:
+                release.set()
+                writer.close(model)
+            self.assertEqual(api.upload_folder.call_count, 4)
+            self.assertEqual(model.training_state['automatic_checkpointing']['pending_uploads'], [])
+            self.assertEqual(len(list((Path(directory)/'checkpoints').iterdir())), 1)
+            self.assertIsNone(writer._executor)

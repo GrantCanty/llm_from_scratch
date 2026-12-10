@@ -968,8 +968,14 @@ Each snapshot lives under `<UTC-run-id>/checkpoints/<kind>_eval_..._update_.../`
 and contains `model.pth` plus `metrics.json`. The existing checkpoint picker finds
 these nested model files. Three newest recovery snapshots are kept locally by
 default; the three milestone snapshots are separate. Older uploaded snapshots
-remain on the Hub. Pending upload failures retain local files and are retried
-on later saves and at training exit. Disk/save failures stop training at a safe
+remain on the Hub. Intermediate uploads run in a single background worker:
+training resumes after the synchronous local save, without waiting for the Hub.
+Only the main training thread updates checkpoint bookkeeping. Pending/in-flight
+files are protected from retention, so local storage can temporarily exceed the
+configured recovery count until uploads complete. Pending upload failures retain
+local files and are retried on later saves and at training exit. The notebook
+waits for pending uploads and shuts down the worker when training finishes or
+raises an error. Disk/save failures stop training at a safe
 boundary rather than claiming that a snapshot was saved. Set recovery interval
 0 to disable periodic saves; milestone saves and uploads have separate controls.
 
@@ -982,10 +988,13 @@ checkpointer = AutomaticCheckpointer(
     "checkpoints/my-run", run_id="my-run", every_evals=100, keep_recovery=3,
     metadata=data_recipe,  # Current source range/tokenizer/packing recipe.
 )
-model.train(train_loader, val_loader, num_epochs=1,
-            on_evaluation=checkpointer, checkpoint_lr_milestones=True,
-            warmup_tokens=6_500_000, lr_sustain_tokens=100_000_000,
-            lr_decay="cosine", decay_tokens=141_500_000)
+try:
+    model.train(train_loader, val_loader, num_epochs=1,
+                on_evaluation=checkpointer, checkpoint_lr_milestones=True,
+                warmup_tokens=6_500_000, lr_sustain_tokens=100_000_000,
+                lr_decay="cosine", decay_tokens=141_500_000)
+finally:
+    checkpointer.close(model)  # Drain background uploads and release the worker.
 ```
 
 Optional `api=HfApi(...)` and `repo_id="owner/model"` enable intermediate Hub
