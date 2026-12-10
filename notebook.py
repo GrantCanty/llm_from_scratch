@@ -1,0 +1,660 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "marimo>=0.26.1", "torch", "datasets", "huggingface_hub",
+#     "tiktoken", "numpy", "matplotlib",
+# ]
+# ///
+
+import marimo
+
+__generated_with = "0.26.1"
+app = marimo.App(width="medium")
+
+
+@app.cell
+def _():
+    import marimo as mo
+    import os
+    import json
+    import math
+    import datetime
+    import importlib
+    import subprocess
+    import sys
+    from pathlib import Path
+    from copy import deepcopy
+    from importlib.metadata import version
+    import torch
+    import numpy as np
+    import datasets
+    import tiktoken
+    import huggingface_hub as hub
+    from torch.utils.data import DataLoader
+    return (
+        mo, os, json, math, datetime, importlib, subprocess, sys, Path,
+        deepcopy, version, torch, np, datasets, tiktoken, hub, DataLoader,
+    )
+
+
+@app.cell
+def _(Path, importlib, subprocess, sys):
+    import shutil as _shutil
+
+    # Molab can persist source files without .git between sessions.
+    # Always replace this one checkout; caches/checkpoints live outside it.
+    code_repo = Path("/marimo/llm_from_scratch")
+    if code_repo.is_symlink():
+        code_repo.unlink()
+    elif code_repo.exists():
+        _shutil.rmtree(code_repo)
+    code_repo.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "clone", "https://github.com/GrantCanty/llm_from_scratch.git", str(code_repo)],
+        check=True,
+    )
+    code_revision = subprocess.check_output(
+        ["git", "-C", str(code_repo), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    # Rerunning the cell must also replace already-imported Python modules.
+    for _name in list(sys.modules):
+        if (_name == "decoder" or _name.startswith("decoder.")
+                or _name == "llm_from_scratch" or _name.startswith("llm_from_scratch.")):
+            del sys.modules[_name]
+    sys.path.insert(0, str(code_repo))
+    importlib.invalidate_caches()
+    print(f"Fresh training checkout: {code_repo} @ {code_revision}")
+    return code_repo, code_revision
+
+
+@app.cell
+def _(code_repo):
+    if not (code_repo / "decoder" / "training_session.py").is_file():
+        raise RuntimeError("The GitHub checkout is missing decoder/training_session.py. "
+                           "Commit and push the notebook support changes before running in Molab.")
+    from decoder import Decoder
+    from decoder.packing import pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION
+    from decoder.sampling import ResumableBatchSampler
+    from decoder.training_session import continuation_plan, source_text_rows
+    from decoder.tokenizers import ByteTokenizer
+    from decoder.utils import calc_metrics_loader
+    return (
+        Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
+        ResumableBatchSampler, continuation_plan, source_text_rows,
+        ByteTokenizer, calc_metrics_loader,
+    )
+
+
+@app.cell
+def _(mo):
+    mo.md("""
+    # Train or continue a model
+
+    Choose a fresh run or a full checkpoint from Hugging Face. Continuation
+    restores the model, optimizer, metrics, tokenizer and data recipe. An
+    interrupted chunk resumes at its committed packed-example cursor; a
+    completed chunk advances to the next source documents for one pass.
+
+    Source rows give an approximate token budget. The prepared-data summary
+    below shows the actual scored tokens. Cached preparation is reused when
+    available. Training starts only when you press **Train**.
+    """)
+    return
+
+
+@app.cell
+def _(mo):
+    mode = mo.ui.dropdown(["Start from scratch", "Continue training"],
+                          value="Start from scratch", label="Training mode")
+    repo_input = mo.ui.text(value="cheoso/gpt_test", label="Hugging Face model repository")
+    model_revision = mo.ui.text(value="main", label="Model repository revision")
+    mo.vstack([mode, repo_input, model_revision])
+    return mode, repo_input, model_revision
+
+
+@app.cell
+def _(hub, mode, model_revision, os, repo_input):
+    hf_token = os.getenv("HF_TOKEN_1") or os.getenv("HF_TOKEN")
+    hf_api = hub.HfApi(token=hf_token)
+    checkpoint_files = []
+    checkpoint_revision = None
+    if mode.value == "Continue training":
+        checkpoint_revision = hf_api.model_info(
+            repo_input.value, revision=model_revision.value).sha
+        checkpoint_files = [
+            name for name in hf_api.list_repo_files(
+                repo_input.value, repo_type="model", revision=checkpoint_revision)
+            if name.endswith((".pth", ".pt", ".bin", ".ckpt"))
+            or name.rsplit("/", 1)[-1] == "model"
+        ]
+    return checkpoint_files, checkpoint_revision, hf_api, hf_token
+
+
+@app.cell
+def _(checkpoint_files, mo, mode):
+    checkpoint_picker = mo.ui.dropdown(checkpoint_files, label="Full training checkpoint")
+    legacy_recipe = mo.ui.text_area(
+        value="{}", label="Missing legacy data recipe (JSON; leave empty for new checkpoints)")
+    if mode.value == "Continue training":
+        mo.output.append(mo.vstack([checkpoint_picker, legacy_recipe]))
+        if not checkpoint_files:
+            mo.output.append(mo.md("No checkpoint files found in this repository/revision."))
+    return checkpoint_picker, legacy_recipe
+
+
+@app.cell
+def _(mo):
+    settings = mo.ui.dictionary({
+        "rows": mo.ui.number(start=1, value=1_500_000, label="New source documents (roughly 1B tokens)"),
+        "validation_rows": mo.ui.number(start=1, value=30_000, label="Validation documents (fresh only)"),
+        "batch_size": mo.ui.number(start=1, value=16, label="Batch size (fresh only)"),
+        "context_length": mo.ui.number(start=2, value=1024, label="Context length (fresh only)"),
+        "emb_dim": mo.ui.number(start=8, value=768, label="Embedding width (fresh only)"),
+        "n_heads": mo.ui.number(start=1, value=12, label="Attention heads (fresh only)"),
+        "n_layers": mo.ui.number(start=1, value=14, label="Layers (fresh only)"),
+        "tokenizer": mo.ui.dropdown(["gpt2", "byte-utf8"], value="gpt2", label="Tokenizer (fresh only)"),
+        "learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="Learning rate (fresh only)"),
+        "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
+        "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
+        "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
+    }).form(submit_button_label="Apply run settings")
+    settings
+    return (settings,)
+
+
+@app.cell
+def _(mo, settings):
+    mo.stop(settings.value is None, mo.md("Apply the run settings to continue."))
+    prepare_button = mo.ui.run_button(label="Prepare selected run")
+    prepare_button
+    return (prepare_button,)
+
+
+@app.cell
+def _(
+    PACKING_SCHEMA_VERSION, checkpoint_picker, checkpoint_revision,
+    continuation_plan, deepcopy, hf_api, hf_token, hub, json, legacy_recipe,
+    mo, mode, prepare_button, repo_input, settings, torch, version,
+):
+    mo.stop(not prepare_button.value)
+    _settings = settings.value
+    model_path = None
+    new_data = False
+    if mode.value == "Continue training":
+        mo.stop(not checkpoint_picker.value, mo.md("Select a full training checkpoint."))
+        model_path = hub.hf_hub_download(
+            repo_input.value, filename=checkpoint_picker.value,
+            revision=checkpoint_revision, repo_type="model", token=hf_token)
+        _payload = torch.load(model_path, map_location="cpu", weights_only=True)
+        data_recipe, new_data = continuation_plan(
+            _payload, int(_settings["rows"]), json.loads(legacy_recipe.value or "{}"))
+        model_config = deepcopy(_payload["model_config"])
+        training_config = deepcopy(_payload["training_config"])
+        saved_loader_specs = deepcopy(_payload["training_state"].get("loader_specs", {}))
+        saved_progress = {
+            key: _payload["training_state"].get(key)
+            for key in ("updates", "scored_tokens", "epoch", "epoch_complete")
+        }
+        del _payload  # Release the RAM copy; the downloaded file stays on disk.
+    else:
+        _revision = hf_api.dataset_info("HuggingFaceFW/fineweb").sha
+        _byte = _settings["tokenizer"] == "byte-utf8"
+        data_recipe = {
+            "dataset": {"repo": "HuggingFaceFW/fineweb", "config": "CC-MAIN-2013-20",
+                        "split": "train", "revision": _revision},
+            "source_range": {"start_row": 0, "row_count": int(_settings["rows"])},
+            "validation": {"repo": "HuggingFaceFW/fineweb", "config": "CC-MAIN-2013-48",
+                           "split": "train", "revision": _revision,
+                           "row_count": int(_settings["validation_rows"]), "text_column": "text"},
+            "tokenizer": ({"library": "decoder.ByteTokenizer", "encoding": "utf-8",
+                           "uppercase_marker": False, "library_version": "1"} if _byte else
+                          {"library": "tiktoken", "encoding": "gpt2",
+                           "library_version": version("tiktoken")}),
+            "preprocessing": {"document_shuffle_seed": 123, "text_column": "text",
+                              "allowed_special": "all"},
+            "packing": {"schema_version": PACKING_SCHEMA_VERSION,
+                        "context_length": int(_settings["context_length"]),
+                        "eot_id": 256 if _byte else 50256,
+                        "tokenization_batch_size": 1000, "append_eot": True,
+                        "window_overlap": 1,
+                        "final_remainder": "emit_if_at_least_two_tokens"},
+            "preparation_versions": {"datasets": version("datasets")},
+            "loading": {
+                "train_sampler": {"batch_size": int(_settings["batch_size"]),
+                                  "shuffle": True, "seed": 123, "drop_last": False},
+                "train_generator_seed": 123,
+                "validation_batch_size": int(_settings["batch_size"]),
+                "validation_drop_last": False,
+            },
+        }
+        model_config = {key: int(_settings[key]) for key in
+                        ("context_length", "emb_dim", "n_heads", "n_layers")}
+        model_config.update(attention_backend="fa4", vocab_size=257 if _byte else 50257)
+        training_config = {
+            "learning_rate": _settings["learning_rate"],
+            "accumulation_steps": int(_settings["accumulation_steps"]),
+        }
+        saved_progress = None
+        saved_loader_specs = None
+    run_plan = {"recipe": data_recipe, "model_path": model_path, "new_data": new_data,
+                "config": model_config, "training": training_config,
+                "cache_dir": _settings["cache_dir"], "output_dir": _settings["output_dir"],
+                "saved_loader_specs": saved_loader_specs,
+                "resume_epoch_target": (saved_progress["epoch"] + 1 if saved_progress else None)}
+    mo.md(f"**Plan:** {'next unseen chunk' if new_data else 'resume current chunk' if model_path else 'fresh run'}\n\n"
+          f"Source rows: `{data_recipe['source_range']}`\n\nSaved progress: `{saved_progress}`")
+    return (run_plan,)
+
+
+@app.cell
+def _(ByteTokenizer, PACKING_SCHEMA_VERSION, run_plan, tiktoken, version):
+    recipe = run_plan["recipe"]
+    if recipe.get("preparation_versions", {}).get("datasets", version("datasets")) != version("datasets"):
+        raise ValueError("Install the saved datasets library version before rebuilding this data recipe.")
+    _spec = recipe["tokenizer"]
+    if _spec.get("library", "tiktoken") == "decoder.ByteTokenizer":
+        tokenizer = ByteTokenizer(encoding=_spec["encoding"],
+                                  uppercase_marker=_spec.get("uppercase_marker", False))
+    elif _spec.get("library", "tiktoken") == "tiktoken":
+        if version("tiktoken") != _spec["library_version"]:
+            raise ValueError(f"Install tiktoken=={_spec['library_version']} to reproduce this tokenizer.")
+        tokenizer = tiktoken.get_encoding(_spec["encoding"])
+    else:
+        raise ValueError("Unsupported tokenizer library; restore its original implementation first.")
+    if tokenizer.n_vocab != run_plan["config"]["vocab_size"]:
+        raise ValueError("Tokenizer vocabulary differs from checkpoint")
+    if tokenizer.eot_token != recipe["packing"]["eot_id"]:
+        raise ValueError("Tokenizer EOT differs from saved packing")
+    if recipe["packing"]["schema_version"] != PACKING_SCHEMA_VERSION:
+        raise ValueError("Packing schema differs; use the checkpoint's original packing implementation.")
+    for _key, _supported in {"append_eot": True, "window_overlap": 1,
+                             "final_remainder": "emit_if_at_least_two_tokens"}.items():
+        if recipe["packing"].get(_key, _supported) != _supported:
+            raise ValueError(f"Unsupported saved packing setting: {_key}")
+    if recipe["preprocessing"].get("allowed_special", "all") != "all":
+        raise ValueError("This packing implementation requires allowed_special='all'.")
+    return recipe, tokenizer
+
+
+@app.cell
+def _(Path, datasets, recipe, run_plan, source_text_rows):
+    cache_root = Path(run_plan["cache_dir"]).expanduser()
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    def load_source(spec, start_row, row_count, text_column):
+        return datasets.Dataset.from_generator(
+            source_text_rows,
+            features=datasets.Features({text_column: datasets.Value("large_string")}),
+            cache_dir=str(cache_root / "source"),
+            gen_kwargs={**{key: spec[key] for key in ("repo", "config", "split", "revision")},
+                        "start_row": start_row, "row_count": row_count, "text_column": text_column},
+        )
+
+    train_data = load_source(recipe["dataset"], **recipe["source_range"],
+                             text_column=recipe["preprocessing"]["text_column"])
+    val_data = load_source(recipe["validation"], 0, recipe["validation"]["row_count"],
+                           recipe["validation"]["text_column"])
+    if not run_plan["new_data"] and run_plan["model_path"] and len(train_data) != recipe["source_range"]["row_count"]:
+        raise ValueError("Recreated source range has a different document count")
+    if not len(train_data) or not len(val_data):
+        raise ValueError("No source data remains, or validation range is empty")
+    return cache_root, train_data, val_data
+
+
+@app.cell
+def _(CausalLMCollator, cache_root, pack_dataset, recipe, tokenizer, train_data, val_data):
+    _packing = recipe["packing"]
+    _context = _packing["context_length"]
+    _seed = recipe["preprocessing"]["document_shuffle_seed"]
+    _source = train_data if _seed is None else train_data.shuffle(seed=_seed)
+    _kwargs = dict(context_length=_context, eot_id=_packing["eot_id"],
+                   tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
+                   cache_dir=str(cache_root / "packed"))
+    tokenized_train = pack_dataset(_source, tokenizer,
+        text_column=recipe["preprocessing"]["text_column"], **_kwargs)
+    tokenized_val = pack_dataset(val_data, tokenizer,
+        text_column=recipe["validation"]["text_column"], **_kwargs)
+    collator = CausalLMCollator(_context, _packing["eot_id"])
+    return collator, tokenized_train, tokenized_val
+
+
+@app.cell
+def _(DataLoader, ResumableBatchSampler, collator, recipe, run_plan, tokenized_train, tokenized_val, torch):
+    _loading = recipe["loading"]
+    _sampler = {key: value for key, value in _loading["train_sampler"].items()
+                if key != "dataset_length"}
+    train_loader = DataLoader(
+        tokenized_train, batch_sampler=ResumableBatchSampler(tokenized_train, **_sampler),
+        generator=(torch.Generator().manual_seed(_loading["train_generator_seed"])
+                   if _loading.get("train_has_generator", True) else None),
+        collate_fn=collator, num_workers=0)
+    val_loader = DataLoader(tokenized_val, batch_size=_loading["validation_batch_size"],
+        shuffle=_loading.get("validation_shuffle", False),
+        generator=(torch.Generator().manual_seed(123)
+                   if _loading.get("validation_has_generator", False) else None),
+        drop_last=_loading["validation_drop_last"], collate_fn=collator, num_workers=0)
+    if run_plan["saved_loader_specs"]:
+        from decoder.checkpoint import validate_resume_loader
+        try:
+            validate_resume_loader(val_loader, run_plan["saved_loader_specs"]["val"])
+            if not run_plan["new_data"]:
+                validate_resume_loader(train_loader, run_plan["saved_loader_specs"]["train"])
+        except ValueError as exc:
+            raise ValueError("Recreated data/loader differs from the saved checkpoint. "
+                             "Use its original preparation code/cache; the notebook will not "
+                             "silently change the dataset or bypass its fingerprint checks.") from exc
+    return train_loader, val_loader
+
+
+@app.cell
+def _(cache_root, mo, np, tokenized_train, train_loader):
+    _count_file = cache_root / f"tokens-{tokenized_train._fingerprint}.txt"
+    if _count_file.exists():
+        prepared_scored_tokens = int(_count_file.read_text())
+    else:
+        prepared_scored_tokens = sum(int(np.count_nonzero(np.diff(ids) == 0))
+            for batch in tokenized_train.select_columns(["document_ids"]).iter(batch_size=1024)
+            for ids in batch["document_ids"])
+        _count_file.write_text(str(prepared_scored_tokens))
+    mo.output.append(mo.md(f"**Prepared:** {len(tokenized_train):,} sequences, {len(train_loader):,} batches, "
+          f"{prepared_scored_tokens:,} scored tokens per full pass ({prepared_scored_tokens / 1e9:.3f}B). "
+          "An interrupted run trains only its remaining suffix."))
+    train_button = mo.ui.run_button(label="Train")
+    train_button
+    return prepared_scored_tokens, train_button
+
+
+@app.cell
+def _(Path, importlib, mo, prepare_button, subprocess, sys):
+    mo.stop(not prepare_button.value)
+    repo = Path("/tmp/flash-attn-4-sm120")
+    libs = Path("/tmp/py-libs")
+    cache = Path("/tmp/pip-cache")
+
+    libs.mkdir(exist_ok=True)
+    cache.mkdir(exist_ok=True)
+
+    # Install FA4 dependencies for every prepared session; pip reuses its cache.
+    subprocess.run(
+        [
+            sys.executable, "-m", "pip", "install",
+            "--cache-dir", str(cache), "--target", str(libs),
+            "kernels", "nvidia-cutlass-dsl", "einops", "apache-tvm-ffi",
+        ],
+        check=True,
+    )
+
+    # 2. Restore the source if /tmp was cleared.
+    if not repo.exists():
+        subprocess.run(
+            [
+                "git", "clone",
+                "https://huggingface.co/SecondNatureComputing/flash-attn-4-sm120",
+                str(repo),
+            ],
+            check=True,
+        )
+
+    # 3. Apply all source patches BEFORE importing FA4.
+    build = repo / "build/torch-cuda"
+
+    def patch_file(path, replacements):
+        source = path.read_text()
+        updated = source
+
+        for old, new in replacements:
+            if old in updated:
+                updated = updated.replace(old, new)
+            elif new not in updated:
+                raise RuntimeError(
+                    f"Unexpected source in {path.name}: {old!r}"
+                )
+
+        if updated != source:
+            backup = path.with_suffix(".py.bak")
+            if not backup.exists():
+                backup.write_text(source)
+            path.write_text(updated)
+
+
+    # A. Existing CUTLASS atomic API compatibility fix.
+    patch_file(
+        build / "utils.py",
+        [
+            (
+                "res=T.f32(), op=nvvm.AtomicOpKind.FADD",
+                "op=nvvm.AtomicOpKind.FADD",
+            ),
+        ],
+    )
+
+
+    # B. Explicit int32 seed types at forward/backward entry points.
+    for filename in ["flash_fwd.py", "flash_bwd.py"]:
+        patch_file(
+            build / filename,
+            [
+                (
+                    "dropout_seed_lo: Optional[int] = None",
+                    "dropout_seed_lo: Optional[Int32] = None",
+                ),
+                (
+                    "dropout_seed_hi: Optional[int] = None",
+                    "dropout_seed_hi: Optional[Int32] = None",
+                ),
+            ],
+        )
+
+
+    # C. Signed seed-word conversion and safe automatic seed generation.
+    interface_path = build / "interface.py"
+    source = interface_path.read_text()
+
+    helper = (
+        "\ndef _seed_word_i32(value):\n"
+        "    # Preserve the 32-bit pattern using a signed int32 representation.\n"
+        "    return (int(value) + 2**31) % 2**32 - 2**31\n"
+    )
+
+    if "def _seed_word_i32(" not in source:
+        backup = interface_path.with_suffix(".py.bak")
+        if not backup.exists():
+            backup.write_text(source)
+        interface_path.write_text(source + "\n" + helper)
+
+    patch_file(
+        interface_path,
+        [
+            (
+                "int(dropout_seed & 0xFFFFFFFF)",
+                "_seed_word_i32(dropout_seed & 0xFFFFFFFF)",
+            ),
+            (
+                "int((dropout_seed >> 32) & 0xFFFFFFFF)",
+                "_seed_word_i32((dropout_seed >> 32) & 0xFFFFFFFF)",
+            ),
+            (
+                "torch.randint(0, 2**63, (1,), dtype=torch.int64)",
+                "torch.randint(0, 2**63 - 1, (1,), dtype=torch.int64)",
+            ),
+        ],
+    )
+
+    source = interface_path.read_text()
+
+    # Only modify compile-time argument lists.
+    # Leave runtime argument lists unchanged.
+    markers = [
+        "compile_args = [",
+        "_flash_attn_bwd.compile_cache[compile_key] = cute.compile(",
+    ]
+
+    expressions = [
+        "_seed_word_i32(dropout_seed & 0xFFFFFFFF)",
+        "_seed_word_i32((dropout_seed >> 32) & 0xFFFFFFFF)",
+    ]
+
+    for marker in markers:
+        if source.count(marker) != 1:
+            raise RuntimeError(f"Unexpected FA4 source layout: {marker}")
+
+        start = source.index(marker)
+        end = source.index("current_stream,", start)
+        section = source[start:end]
+
+        for expression in expressions:
+            replacement = f"Int32({expression})"
+
+            # Safe to rerun.
+            if replacement in section:
+                continue
+
+            if section.count(expression) != 1:
+                raise RuntimeError(
+                    f"Expected one compile-time occurrence: {expression}"
+                )
+
+            section = section.replace(expression, replacement)
+
+        source = source[:start] + section + source[end:]
+
+    interface_path.write_text(source)
+    print("FA4 compile-time seed arguments patched")
+
+    # print("FA4 source patches applied")
+
+    # 4. Make dependencies and patched FA4 importable.
+    sys.path.insert(0, str(libs))
+    sys.path.insert(0, str(repo / "build"))
+    importlib.invalidate_caches()
+
+    fa4 = importlib.import_module("torch-cuda")
+    print("Loaded:", fa4.__file__)
+    return (fa4,)
+
+
+@app.cell
+def _(
+    Decoder, Path, datetime, deepcopy, fa4, mo, prepared_scored_tokens, recipe, run_plan,
+    tokenized_train, tokenizer, train_button, train_data, train_loader,
+    val_data, val_loader,
+):
+    mo.stop(not train_button.value)
+    _cfg = run_plan["config"]
+    _kernel = fa4.flash_attn_func
+    if run_plan["model_path"] is None:
+        model = Decoder(**{key: _cfg[key] for key in (
+            "n_layers", "n_heads", "emb_dim", "context_length", "vocab_size", "attention_backend")},
+            flash_attn_func=_kernel, seed=42)
+    else:
+        # A tiny placeholder avoids allocating the full model twice on the GPU.
+        # resume() loads the saved architecture and weights.
+        model = Decoder(n_layers=1, n_heads=1, emb_dim=8, context_length=2, vocab_size=4)
+    _recipe = deepcopy(recipe)
+    _recipe["source_range"]["row_count"] = len(train_data)
+    _recipe["prepared_dataset"] = {"fingerprint": tokenized_train._fingerprint,
+                                   "packed_examples": len(tokenized_train),
+                                   "scored_tokens_per_pass": prepared_scored_tokens}
+    _recipe["bpb_eval"] = _recipe.get("bpb_eval", {"rows": 64})
+    _bpb = (val_data[:_recipe["bpb_eval"]["rows"]][recipe["validation"]["text_column"]], tokenizer)
+    _directory = Path(run_plan["output_dir"]).expanduser()
+    _directory.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = str(_directory / (datetime.datetime.now(datetime.timezone.utc)
+                          .strftime("%Y-%m-%d-%H-%M-%S-%f") + ".pth"))
+    try:
+        if run_plan["model_path"] is not None:
+            train_results = model.resume(
+                run_plan["model_path"], train_loader, val_loader,
+                new_data=run_plan["new_data"], flash_attn_func=_kernel, bpb_eval=_bpb,
+                **({} if run_plan["new_data"] else {"num_epochs": run_plan["resume_epoch_target"]}))
+        else:
+            model.checkpoint_metadata = deepcopy(_recipe)
+            train_results = model.train(
+                train_loader, val_loader, num_epochs=1,
+                optimizer_type="muon", learning_rate=run_plan["training"]["learning_rate"],
+                accumulation_steps=run_plan["training"]["accumulation_steps"],
+                warmup_tokens=6_500_000, lr_sustain_tokens=100_000_000,
+                decay_tokens=141_500_000, lr_decay="cosine", min_lr_ratio=1/3,
+                adaptive_clip=True, clip_multiplier=3., clip_window=100,
+                clip_min_history=20, bpb_eval=_bpb)
+    finally:
+        # Also retain the current source recipe on a safely interrupted run.
+        if model.training_state:
+            model.checkpoint_metadata.update(deepcopy(_recipe))
+            if model.training_state.get("checkpoint_safe"):
+                model.save_checkpoint(checkpoint_path)
+                print(f"Full checkpoint saved: {checkpoint_path}")
+            else:
+                print("Update was interrupted before a safe boundary. Resume the previous checkpoint.")
+    mo.md(f"Training finished. Full checkpoint: `{checkpoint_path}`")
+    return checkpoint_path, model, train_results
+
+
+@app.cell
+def _(model, mo, train_results):
+    import matplotlib.pyplot as plt
+    _tokens = train_results[6]
+    _fig, _axes = plt.subplots(1, 3, figsize=(15, 4), constrained_layout=True)
+    _axes[0].plot(_tokens, train_results[0], label="Train loss")
+    _axes[0].plot(_tokens, train_results[2], label="Validation loss")
+    _axes[0].legend()
+    _axes[1].plot(_tokens, train_results[4])
+    _axes[1].set_title("Validation perplexity")
+    _axes[2].plot(_tokens, train_results[5])
+    _axes[2].set_title("Validation token accuracy")
+    for _axis in _axes:
+        _axis.set_xlabel("Cumulative scored tokens")
+    mo.output.append(_fig)
+    mo.output.append(mo.ui.table([
+        {key: value for key, value in record.items()
+         if key not in ("loss_by_pos", "train_loss_by_pos", "position_counts")}
+        for record in model.evaluation_history
+    ]))
+    return
+
+
+@app.cell
+def _(mo, model):
+    test_button = mo.ui.run_button(label="Evaluate held-out test data and save metrics")
+    test_button
+    return (test_button,)
+
+
+@app.cell
+def _(
+    CausalLMCollator, DataLoader, cache_root, calc_metrics_loader, checkpoint_path,
+    datasets, hf_api, math, mo, model, pack_dataset, recipe, test_button, tokenizer,
+):
+    mo.stop(not test_button.value)
+    _spec = model.checkpoint_metadata.get("test") or {
+        "repo": "PleIAs/common_corpus", "config": None, "split": "train",
+        "revision": hf_api.dataset_info("PleIAs/common_corpus").sha,
+        "language": "English", "row_count": 60_000, "text_column": "text",
+    }
+    _stream = datasets.load_dataset(_spec["repo"], _spec["config"], split=_spec["split"],
+                                    revision=_spec["revision"], streaming=True)
+    _stream = _stream.filter(lambda row: row["language"] == _spec["language"])
+    _test_data = datasets.Dataset.from_list(list(_stream.take(_spec["row_count"])))
+    _packing = recipe["packing"]
+    _packed = pack_dataset(_test_data, tokenizer, _packing["context_length"],
+        eot_id=_packing["eot_id"], text_column=_spec["text_column"],
+        cache_dir=str(cache_root / "packed"))
+    _loader = DataLoader(_packed, batch_size=recipe["loading"]["validation_batch_size"],
+        collate_fn=CausalLMCollator(_packing["context_length"], _packing["eot_id"]))
+    _was_training = model.decoder_model.training
+    model.decoder_model.eval()
+    try:
+        _metrics = calc_metrics_loader(_loader, model.decoder_model, model.device)
+    finally:
+        model.decoder_model.train(_was_training)
+    _metrics["perplexity"] = math.exp(_metrics["loss"])
+    model.record_evaluation(_metrics, split="test", metadata=_spec)
+    model.checkpoint_metadata["test"] = _spec
+    model.save_checkpoint(checkpoint_path)
+    mo.md(f"Test loss: {_metrics['loss']:.4f}; accuracy: {_metrics['accuracy']:.2%}; "
+          f"perplexity: {_metrics['perplexity']:.2f}. Metrics saved to `{checkpoint_path}`.")
+    return
+
+
+if __name__ == "__main__":
+    app.run()

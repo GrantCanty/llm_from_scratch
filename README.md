@@ -829,3 +829,46 @@ those original metrics; named evaluation records start with the next evaluation.
 Weights-only exports do not contain metrics. Reset/cleanup discards retained
 checkpoint state, so save first. No additional metrics evaluation pass is added
 by the history recording itself.
+
+### Interactive Marimo training
+
+Open/upload `notebook.py` in Molab (Python 3.11+). Before importing training
+code, its bootstrap cell deletes `/marimo/llm_from_scratch` and clones
+`https://github.com/GrantCanty/llm_from_scratch.git` again. This handles Molab
+sessions that retain source files but lose `.git`. Only that checkout is deleted;
+the default data cache (`/marimo/.training-cache`) and checkpoint directory
+(`/marimo/checkpoints`) are outside it. Already-imported training modules are
+cleared when the bootstrap cell reruns, and the new Git revision is printed.
+Commit and push the notebook support modules to GitHub before using this flow.
+FA4 setup retains the existing SM120 patches and installs dependencies whenever
+you press Prepare selected run, for both fresh and continued training. Fresh
+models always use FA4.
+
+1. Choose **Start from scratch** or **Continue training**. For continuation,
+   enter the model repository (default `cheoso/gpt_test`) and select a full
+   checkpoint file. `HF_TOKEN_1`, `HF_TOKEN`, or the cached Hub login provides
+   authentication. Model and dataset revisions are pinned to commits.
+2. Apply run settings and press **Prepare selected run**. Fresh runs use one
+   epoch of FineWeb `CC-MAIN-2013-20`; validation uses `CC-MAIN-2013-48`.
+   Continuation restores the saved source/tokenizer/packing and loader settings.
+   Interrupted chunks retain their original range; completed chunks advance
+   to the next range using the requested new document count. Document counts
+   approximate token budgets; the summary reports actual scored tokens.
+3. Press **Train**. Full checkpoints include data provenance and accumulated
+   metrics. Safe interruptions also save retained state; incomplete optimizer
+   updates require recovery from the previous checkpoint. Final held-out test
+   evaluation has its own button and persists its metrics to the same file.
+
+Keep `.training-cache` on persistent storage to reuse downloaded source chunks
+and packed datasets. Missing caches are rebuilt from the pinned source recipe.
+Training resume still validates dataset fingerprints and loader configuration;
+it never bypasses a mismatch. Existing prepared caches from other notebook
+implementations may have different fingerprints, even for the same text.
+
+Legacy checkpoints can supply missing provenance through the JSON input using
+actual original values (including validation source revision and row count).
+Unknown source offsets cannot be inferred. Weights-only files and unsupported
+samplers cannot resume through this notebook. Tokenizer/library and packing
+schema mismatches produce errors rather than silently changing the recipe.
+Continuation preserves the saved LR schedule, including its floor after the
+original decay horizon; fresh-run tuning controls do not override it.

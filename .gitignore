@@ -18,3 +18,5 @@ decoder/stream_data.py
 
 *.DS_Store
 TRAINING_PLAN.md
+# Persistent Marimo training data cache (Arrow source/packed datasets).
+.training-cache/
