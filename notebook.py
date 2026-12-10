@@ -158,10 +158,11 @@ def _(mo):
         "n_heads": mo.ui.number(start=1, value=12, label="Attention heads (fresh only)"),
         "n_layers": mo.ui.number(start=1, value=14, label="Layers (fresh only)"),
         "tokenizer": mo.ui.dropdown(["gpt2", "byte-utf8"], value="gpt2", label="Tokenizer (fresh only)"),
-        "learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="Learning rate (fresh only)"),
-        "optimizer_type": mo.ui.dropdown(["muon", "adamw"], value="muon", label="Optimizer (fresh only)"),
-        "weight_decay": mo.ui.number(start=0, value=0.1, label="Weight decay (fresh only)"),
-        "muon_learning_rate": mo.ui.number(start=0.000001, value=0.02, label="Muon matrix learning rate (fresh only)"),
+        "optimizer_mode": mo.ui.dropdown(["Muon + AdamW", "AdamW only"], value="Muon + AdamW", label="Optimizer combination (fresh only)"),
+        "adamw_learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="AdamW peak learning rate (fresh only)"),
+        "muon_learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="Muon peak learning rate (fresh only; Muon + AdamW)"),
+        "weight_decay": mo.ui.number(start=0, value=0.1, label="AdamW weight decay (fresh only)"),
+        "muon_weight_decay": mo.ui.number(start=0, value=0.1, label="Muon weight decay (fresh only; Muon + AdamW)"),
         "lr_decay": mo.ui.dropdown(["cosine", "constant"], value="cosine", label="LR schedule (fresh only)"),
         "warmup_tokens": mo.ui.number(start=0, value=6_500_000, label="Warmup tokens; 0 disables (fresh only)"),
         "sustain_tokens": mo.ui.number(start=0, value=100_000_000, label="Tokens at peak LR after warmup; cosine only (fresh only)"),
@@ -178,7 +179,14 @@ def _(mo):
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
     }).form(submit_button_label="Accept setup and train")
-    settings
+    mo.vstack([
+        mo.md("**Muon + AdamW** uses Muon for hidden weight matrices and AdamW for "
+              "embeddings, the output head, biases and normalization parameters. "
+              "Set each optimizer's peak learning rate separately. The shared schedule "
+              "scales each peak by the same factor. AdamW only ignores Muon settings. "
+              "Continued runs restore both rates from the checkpoint."),
+        settings,
+    ])
     return (settings,)
 
 
@@ -248,13 +256,15 @@ def _(
         _horizon = _warmup + _sustain + int(_settings["cooldown_tokens"]) if _cosine else 0
         training_config = {
             key: _settings[key] for key in (
-                "learning_rate", "optimizer_type", "weight_decay", "muon_learning_rate",
+                "weight_decay", "muon_learning_rate", "muon_weight_decay",
                 "lr_decay", "min_lr_ratio", "drop_rate", "adaptive_clip", "clip_multiplier")
         }
         training_config.update({key: int(_settings[key]) for key in (
             "accumulation_steps", "clip_window", "clip_min_history", "eval_freq", "eval_iter")})
-        training_config.update(warmup_tokens=_warmup, lr_sustain_tokens=_sustain,
-                               decay_tokens=_horizon)
+        training_config.update(
+            learning_rate=_settings["adamw_learning_rate"],
+            optimizer_type="muon" if _settings["optimizer_mode"] == "Muon + AdamW" else "adamw",
+            warmup_tokens=_warmup, lr_sustain_tokens=_sustain, decay_tokens=_horizon)
         LearningRateSchedule(**{key: training_config[key] for key in (
             "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None
@@ -267,6 +277,9 @@ def _(
                 "resume_epoch_target": (saved_progress["epoch"] + 1 if saved_progress else None)}
     mo.md(f"**Plan:** {'next unseen chunk' if new_data else 'resume current chunk' if model_path else 'fresh run'}\n\n"
           f"Source rows: `{data_recipe['source_range']}`\n\nSaved progress: `{saved_progress}`\n\n"
+          f"Optimizers: `{training_config['optimizer_type']}`; "
+          f"AdamW peak LR: `{training_config['learning_rate']}`; "
+          f"Muon peak LR: `{training_config.get('muon_learning_rate')}`\n\n"
           f"LR schedule: `{ {key: training_config.get(key) for key in ('lr_decay', 'warmup_tokens', 'lr_sustain_tokens', 'decay_tokens', 'min_lr_ratio')} }`\n\n"
           "Decay tokens above are the cumulative end of warmup + sustain + cooldown. "
           "Constant LR ignores sustain/cooldown. Continued runs use saved training settings.")

@@ -878,8 +878,8 @@ schema mismatches produce errors rather than silently changing the recipe.
 Continuation preserves the saved LR schedule, including its floor after the
 original decay horizon; fresh-run tuning controls do not override it.
 
-Fresh-run settings also expose optimizer/weight decay, Muon matrix learning
-rate, dropout, token-based warmup, a cosine sustain phase, cooldown duration,
+Fresh-run settings also expose separate AdamW/Muon peak learning rates and
+weight decay, dropout, token-based warmup, a cosine sustain phase, cooldown duration,
 minimum LR ratio, adaptive-clipping controls, and evaluation frequency/batches.
 The cooldown field is a duration: the cumulative `decay_tokens` horizon passed
 to training is warmup + sustain + cooldown. Constant LR supports warmup and
@@ -906,3 +906,13 @@ training RNG and loader-generator state. Each held-out record includes
 The notebook displays loss curves and a final metric table, then links to the
 uploaded folder. Upload uses a single folder commit for the checkpoint and JSON;
 it can be retried without repeating training or evaluation.
+
+
+The optimizer-combination selector chooses **Muon + AdamW** (the default) or
+**AdamW only**. In the combined mode, Muon owns hidden Linear weight matrices;
+AdamW owns embeddings, the output head, biases, and normalization parameters.
+The two clearly named LR fields set independent peak rates. Both start at
+0.00085 by default with the existing `match_rms_adamw` Muon scaling; each can be
+edited independently. The warmup/decay factor multiplies both peaks, preserving
+their configured ratio. AdamW-only mode ignores Muon fields. Resume restores
+the saved optimizer combination and both peak rates.
