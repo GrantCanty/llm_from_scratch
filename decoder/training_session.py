@@ -159,6 +159,7 @@ def write_run_metrics(decoder, path, *, run_id, status, code_revision=None):
                          if key != 'flash_attn_func'},
         'training_config': decoder.training_config,
         'evaluation_history': history,
+        'automatic_checkpointing': state.get('automatic_checkpointing', {}),
         'training_history': decoder.training_history,
         'legacy_evaluation_results': decoder.training_results,
         'nonfinite_values': 'NaN and infinity are represented as null',

@@ -79,6 +79,7 @@ def _(code_repo):
         continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run,
     )
     from decoder.source_cache import load_cached_source
+    from decoder.automatic_checkpoints import AutomaticCheckpointer
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
@@ -86,7 +87,7 @@ def _(code_repo):
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
-        evaluate_split, write_run_metrics, upload_run, load_cached_source,
+        evaluate_split, write_run_metrics, upload_run, load_cached_source, AutomaticCheckpointer,
     )
 
 
@@ -178,6 +179,10 @@ def _(mo):
         "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates (fresh only)"),
         "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
         "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
+        "checkpoint_every_evals": mo.ui.number(start=0, value=100, label="Recovery checkpoint every N evaluations; 0 disables"),
+        "checkpoint_keep": mo.ui.number(start=1, value=3, label="Local recovery checkpoints to keep (milestones kept separately)"),
+        "checkpoint_lr_milestones": mo.ui.checkbox(value=True, label="Checkpoint first/last peak LR and first cooldown update"),
+        "checkpoint_upload": mo.ui.checkbox(value=True, label="Upload automatic checkpoints to Hugging Face during training"),
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
     }).form(submit_button_label="Accept setup and train")
@@ -280,6 +285,10 @@ def _(
                 "config": model_config, "training": training_config,
                 "cache_dir": _settings["cache_dir"], "output_dir": _settings["output_dir"],
                 "upload_repo": repo_input.value.strip(),
+                "checkpointing": {"every_evals": int(_settings["checkpoint_every_evals"]),
+                                  "keep_recovery": int(_settings["checkpoint_keep"]),
+                                  "lr_milestones": _settings["checkpoint_lr_milestones"],
+                                  "upload": _settings["checkpoint_upload"]},
                 "saved_loader_specs": saved_loader_specs,
                 "resume_epoch_target": (saved_progress["epoch"] + 1 if saved_progress else None)}
     mo.md(f"**Plan:** {'next unseen chunk' if new_data else 'resume current chunk' if model_path else 'fresh run'}\n\n"
@@ -585,7 +594,8 @@ def _(Path, importlib, run_plan, subprocess, sys):
 
 @app.cell
 def _(
-    Decoder, Path, code_revision, datetime, deepcopy, fa4, mo, prepared_scored_tokens, recipe, run_plan,
+    AutomaticCheckpointer, Decoder, Path, code_revision, datetime, deepcopy, fa4, hf_api,
+    mo, prepared_scored_tokens, recipe, run_plan,
     tokenized_train, tokenizer, train_data, train_loader,
     val_data, val_loader, write_run_metrics,
 ):
@@ -613,17 +623,25 @@ def _(
     run_directory.mkdir(parents=True, exist_ok=True)
     checkpoint_path = str(run_directory / "model.pth")
     metrics_path = str(run_directory / "metrics.json")
+    _policy = run_plan["checkpointing"]
+    _checkpointer = AutomaticCheckpointer(
+        run_directory, run_id=run_id, every_evals=_policy["every_evals"],
+        keep_recovery=_policy["keep_recovery"], metadata=_recipe, code_revision=code_revision,
+        api=hf_api if _policy["upload"] else None, repo_id=run_plan["upload_repo"],
+    )
     try:
         if run_plan["model_path"] is not None:
             train_results = model.resume(
                 run_plan["model_path"], train_loader, val_loader,
                 new_data=run_plan["new_data"], flash_attn_func=_kernel, bpb_eval=_bpb,
+                on_evaluation=_checkpointer, checkpoint_lr_milestones=_policy["lr_milestones"],
                 **({} if run_plan["new_data"] else {"num_epochs": run_plan["resume_epoch_target"]}))
         else:
             model.checkpoint_metadata = deepcopy(_recipe)
             train_results = model.train(
                 train_loader, val_loader, num_epochs=1,
-                bpb_eval=_bpb, **run_plan["training"])
+                bpb_eval=_bpb, on_evaluation=_checkpointer,
+                checkpoint_lr_milestones=_policy["lr_milestones"], **run_plan["training"])
     finally:
         # Also retain the current source recipe on a safely interrupted run.
         if model.training_state:
@@ -633,6 +651,7 @@ def _(
                 write_run_metrics(model, metrics_path, run_id=run_id,
                     status="training_complete" if model.training_state.get("epoch_complete") else "interrupted",
                     code_revision=code_revision)
+                _checkpointer.flush_uploads(model)
                 print(f"Full checkpoint and metrics saved: {run_directory}")
             else:
                 print("Update was interrupted before a safe boundary. Resume the previous checkpoint.")

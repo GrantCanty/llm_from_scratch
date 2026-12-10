@@ -120,7 +120,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                                 resume_state=None, max_updates=None, lr_decay='constant',
                                 decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
                                 lr_sustain_steps=0, lr_sustain_tokens=0,
-                                bpb_eval=None):
+                                bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
     """Linear warmup with optional cosine decay; existing result tuple is preserved.
 
     Warmup uses either optimizer updates or non-ignored targets. Each update uses
@@ -130,6 +130,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
     flushing partial groups at epoch end. Clipping follows normalization, once
     across both optimizers. Fresh calls reset progress; resume_state restores it.
     """
+    if not isinstance(checkpoint_lr_milestones, bool):
+        raise ValueError('checkpoint_lr_milestones must be a boolean')
     if bpb_eval is not None:
         texts, tokenizer = bpb_eval
         bpb_eval = tuple(texts), tokenizer
@@ -145,7 +147,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
     if max_updates is not None and (isinstance(max_updates, bool) or
             not isinstance(max_updates, Integral) or max_updates < 1):
         raise ValueError('max_updates must be a positive integer or None')
-    if training_state is None and resumable_sampler(train_loader) is not None:
+    if training_state is None and (resumable_sampler(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
     microbatches_seen = 0
@@ -199,8 +201,96 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                               adaptive_clipping=clipper.state_dict(),
                               loader_specs=dict(train=loader_spec(train_loader), val=loader_spec(val_loader)),
                               examples_consumed=prior.get('examples_consumed', 0) if prior else 0,
-                              evaluation_history=cpu_snapshot(prior.get('evaluation_history', [])) if prior else [])
+                              evaluation_history=cpu_snapshot(prior.get('evaluation_history', [])) if prior else [],
+                              evaluation_count=(prior.get('evaluation_count', sum(
+                                  'eval_batches' in row for row in prior.get('evaluation_history', []))) if prior else 0),
+                              last_evaluated_update=prior.get('last_evaluated_update', -1) if prior else -1,
+                              lr_checkpoint_updates=cpu_snapshot(prior.get('lr_checkpoint_updates', {})) if prior else {})
         results()
+
+    last_observation = update_history[-1] if update_history else {}
+
+    def run_evaluation(reasons=()):
+        update = global_step + 1
+        already_evaluated = (training_state is not None and
+                             training_state.get('last_evaluated_update') == update)
+        if not already_evaluated:
+            with evaluation_view(train_loader), evaluation_view(val_loader):
+                train_loss, train_loss_by_pos, val_loss, val_loss_by_pos, val_perplexity, val_accuracy = evaluate_model(model, train_loader, val_loader, device, eval_iter)
+            val_bpb = None
+            if bpb_eval is not None:
+                texts, tokenizer = bpb_eval
+                val_bpb = evaluate_bpb(model, texts, tokenizer)
+                if update_history is not None:
+                    update_history[-1]['val_bpb'] = val_bpb
+                print(f'val_bpb: {val_bpb:.4f}')
+
+            train_losses.append(train_loss)
+            val_losses.append(val_loss)
+            val_perplexities.append(val_perplexity)
+            val_accuracies.append(val_accuracy)
+
+            track_tokens_seen.append(tokens_seen)
+
+            train_loss_by_pos_list.append(train_loss_by_pos.detach().cpu())
+
+            val_loss_by_pos_list.append(val_loss_by_pos.detach().cpu())
+
+            if training_state is not None:
+                training_state['evaluation_history'].append({
+                    'split': 'validation', 'epoch': epoch,
+                    'update': global_step + 1, 'scored_tokens': tokens_seen,
+                    'train_loss': train_loss,
+                    'train_perplexity': math.exp(train_loss),
+                    'loss': val_loss, 'perplexity': val_perplexity,
+                    'accuracy': val_accuracy, 'bits_per_byte': val_bpb,
+                    'train_loss_by_pos': train_loss_by_pos.detach().cpu().clone(),
+                    'loss_by_pos': val_loss_by_pos.detach().cpu().clone(),
+                    'eval_batches': eval_iter,
+                })
+            if update_history is not None:
+                update_history[-1].update(
+                    train_loss=train_loss, val_loss=val_loss,
+                    val_perplexity=val_perplexity, val_accuracy=val_accuracy)
+            reserved = last_observation.get('peak_memory_reserved_bytes')
+            allocated = last_observation.get('peak_memory_allocated_bytes')
+            peak_reserves.append(reserved)
+            observed_norm = last_observation.get('grad_norm', float('nan'))
+            observed_clip = last_observation.get('clip_factor', float('nan'))
+            observed_rate = last_observation.get('tokens_per_second', 0.)
+
+            lr_summary = ', '.join(
+                f"{group.get('optimizer_name', type(optimizer).__name__)}[{index}]={group['lr']:.3g}"
+                for index, group in enumerate(optimizer.param_groups))
+            print(f'epoch {epoch+1} (step {global_step:06d} - tokens seen {tokens_seen})\ntrain_loss: {train_loss:.3f} val_loss: {val_loss:.3f} val_perplexity: {val_perplexity:.2f} val_accuracy: {val_accuracy:.2%} grad_norm: {observed_norm:.2f} clip_factor: {observed_clip:.3f} lr: {lr_summary}')
+            memory = (f'{allocated / 2**30:.2f} GiB allocated, '
+                      f'{reserved / 2**30:.2f} GiB reserved'
+                      if allocated is not None else 'N/A (non-CUDA)')
+            print(f'last update: {observed_rate:,.0f} scored tokens/s | peak memory: {memory}')
+            results()
+
+            if training_state is not None:
+                training_state['evaluation_count'] += 1
+                training_state['last_evaluated_update'] = update
+        if training_state is not None:
+            training_state['loader_generators'] = loader_generator_state(train_loader)
+            training_state['val_loader_generators'] = loader_generator_state(val_loader)
+            val_sampler = resumable_sampler(val_loader)
+            if val_sampler is not None:
+                training_state['val_sampler_state'] = val_sampler.state_dict()
+            previous_milestones = dict(training_state['lr_checkpoint_updates'])
+            for reason in reasons:
+                if reason in ('first_peak', 'last_peak', 'first_cooldown'):
+                    training_state['lr_checkpoint_updates'][reason] = update
+        if on_evaluation is not None:
+            current_factor, current_phase = schedule.at(updates=update, tokens=tokens_seen)
+            try:
+                on_evaluation(dict(reasons=list(reasons), update=update,
+                                   evaluation=training_state['evaluation_count'],
+                                   lr_factor=current_factor, lr_phase=current_phase))
+            except BaseException:
+                training_state['lr_checkpoint_updates'] = previous_milestones
+                raise
 
     # Release local snapshots/graphs even when a notebook retains a traceback.
     # External optimizer ownership is unchanged for this lower-level API.
@@ -224,8 +314,34 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                     training_state.update(epoch=epoch, epoch_complete=False, batches_consumed_epoch=0,
                                           epoch_start_rng=rng_state(device),
                                           epoch_start_loader_generators=loader_generator_state(train_loader))
-            for microbatches in scored_microbatch_groups(epoch_loader, accumulation_steps, training_state):
+            groups = iter(scored_microbatch_groups(epoch_loader, accumulation_steps, training_state))
+            while True:
+                # Fetch/count the next group without applying its gradients. If it
+                # starts cooldown, save the previous committed peak-LR weights.
+                committed_batches = training_state.get('batches_consumed_epoch', 0) if training_state is not None else 0
+                try:
+                    microbatches = next(groups)
+                except StopIteration:
+                    break
                 scored_tokens = sum(count for _, count in microbatches)
+                next_factor, next_phase = schedule.at(updates=global_step + 2,
+                                                      tokens=tokens_seen + scored_tokens)
+                entering_cooldown = (next_phase in ('decay', 'minimum') and
+                    (global_step < 0 or schedule.at(updates=global_step + 1, tokens=tokens_seen)[1]
+                     not in ('decay', 'minimum')))
+                if on_evaluation is not None and checkpoint_lr_milestones and global_step >= 0:
+                    previous_factor, previous_phase = schedule.at(updates=global_step + 1, tokens=tokens_seen)
+                    if previous_factor == 1. and previous_phase in ('warmup', 'sustain', 'constant'):
+                        pending_batches = training_state['batches_consumed_epoch']
+                        training_state.update(batches_consumed_epoch=committed_batches, checkpoint_safe=True)
+                        if 'first_peak' not in training_state['lr_checkpoint_updates']:
+                            run_evaluation(('first_peak',))
+                        if (next_phase in ('decay', 'minimum') and
+                                'last_peak' not in training_state['lr_checkpoint_updates']):
+                            run_evaluation(('last_peak',))
+                        # Only restore the pending cursor after a successful save;
+                        # failure leaves a safe, resumable committed boundary.
+                        training_state.update(batches_consumed_epoch=pending_batches, checkpoint_safe=False)
                 # Measure complete updates, excluding loader/evaluation time. Resetting
                 # peaks retains live allocations (weights, gradients, optimizer state).
                 if cuda_device is not None:
@@ -247,8 +363,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 clipping = clipper.apply(model.parameters())
                 grad_norm = clipping['grad_norm']
 
-                factor, lr_phase = schedule.at(updates=global_step + 2,
-                                               tokens=tokens_seen + scored_tokens)
+                factor, lr_phase = next_factor, next_phase
                 for group, peak_lr in zip(optimizer.param_groups, peak_lrs):
                     group['lr'] = peak_lr * factor
                 sample_update = (update_history is not None and update_norm_interval > 0
@@ -299,55 +414,18 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                         'peak_memory_reserved_bytes': peak_reserved,
                     })
 
-                if global_step % eval_freq == 0:
-                    with evaluation_view(train_loader), evaluation_view(val_loader):
-                        train_loss, train_loss_by_pos, val_loss, val_loss_by_pos, val_perplexity, val_accuracy = evaluate_model(model, train_loader, val_loader, device, eval_iter)
-                    val_bpb = None
-                    if bpb_eval is not None:
-                        texts, tokenizer = bpb_eval
-                        val_bpb = evaluate_bpb(model, texts, tokenizer)
-                        if update_history is not None:
-                            update_history[-1]['val_bpb'] = val_bpb
-                        print(f'val_bpb: {val_bpb:.4f}')
-
-                    train_losses.append(train_loss)
-                    val_losses.append(val_loss)
-                    val_perplexities.append(val_perplexity)
-                    val_accuracies.append(val_accuracy)
-
-                    track_tokens_seen.append(tokens_seen)
-
-                    train_loss_by_pos_list.append(train_loss_by_pos.detach().cpu())
-
-                    val_loss_by_pos_list.append(val_loss_by_pos.detach().cpu())
-
-                    if training_state is not None:
-                        training_state['evaluation_history'].append({
-                            'split': 'validation', 'epoch': epoch,
-                            'update': global_step + 1, 'scored_tokens': tokens_seen,
-                            'train_loss': train_loss,
-                            'train_perplexity': math.exp(train_loss),
-                            'loss': val_loss, 'perplexity': val_perplexity,
-                            'accuracy': val_accuracy, 'bits_per_byte': val_bpb,
-                            'train_loss_by_pos': train_loss_by_pos.detach().cpu().clone(),
-                            'loss_by_pos': val_loss_by_pos.detach().cpu().clone(),
-                            'eval_batches': eval_iter,
-                        })
-                    if update_history is not None:
-                        update_history[-1].update(
-                            train_loss=train_loss, val_loss=val_loss,
-                            val_perplexity=val_perplexity, val_accuracy=val_accuracy)
-                    peak_reserves.append(peak_reserved)
-
-                    lr_summary = ', '.join(
-                        f"{group.get('optimizer_name', type(optimizer).__name__)}[{index}]={group['lr']:.3g}"
-                        for index, group in enumerate(optimizer.param_groups))
-                    print(f'epoch {epoch+1} (step {global_step:06d} - tokens seen {tokens_seen})\ntrain_loss: {train_loss:.3f} val_loss: {val_loss:.3f} val_perplexity: {val_perplexity:.2f} val_accuracy: {val_accuracy:.2%} grad_norm: {grad_norm:.2f} clip_factor: {clipping["clip_factor"]:.3f} lr: {lr_summary}')
-                    memory = (f'{peak_allocated / 2**30:.2f} GiB allocated, '
-                              f'{peak_reserved / 2**30:.2f} GiB reserved'
-                              if peak_allocated is not None else 'N/A (non-CUDA)')
-                    print(f'last update: {tokens_per_second:,.0f} scored tokens/s | peak memory: {memory}')
-                    results()
+                last_observation = dict(grad_norm=grad_norm, clip_factor=clipping['clip_factor'],
+                    peak_memory_allocated_bytes=peak_allocated, peak_memory_reserved_bytes=peak_reserved,
+                    tokens_per_second=tokens_per_second)
+                first_peak = (on_evaluation is not None and checkpoint_lr_milestones and factor == 1.
+                              and lr_phase in ('warmup', 'sustain', 'constant')
+                              and 'first_peak' not in training_state['lr_checkpoint_updates'])
+                first_cooldown = (on_evaluation is not None and checkpoint_lr_milestones
+                                  and entering_cooldown
+                                  and 'first_cooldown' not in training_state['lr_checkpoint_updates'])
+                reasons = (('first_peak',) if first_peak else ()) + (('first_cooldown',) if first_cooldown else ())
+                if global_step % eval_freq == 0 or reasons:
+                    run_evaluation(reasons)
 
                 if stop_update is not None and global_step + 1 >= stop_update:
                     if training_state is not None:
@@ -368,7 +446,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
             val_sampler = resumable_sampler(val_loader)
             if val_sampler is not None:
                 training_state['val_sampler_state'] = val_sampler.state_dict()
-        loss = snapshot = microbatches = unpacked = epoch_loader = None
+        loss = snapshot = microbatches = unpacked = epoch_loader = groups = None
         input_batch = target_batch = attention_mask = document_ids = position_ids = None
         train_loss_by_pos = val_loss_by_pos = None
 

@@ -937,3 +937,56 @@ The two clearly named LR fields set independent peak rates. Both start at
 edited independently. The warmup/decay factor multiplies both peaks, preserving
 their configured ratio. AdamW-only mode ignores Muon fields. Resume restores
 the saved optimizer combination and both peak rates.
+
+
+### Automatic checkpoints during Molab training
+
+The notebook saves full model/optimizer/cursor state and `metrics.json` at:
+
+- **First peak LR:** the first completed update at the configured peak rate.
+- **Last peak LR:** the last completed peak-rate update, before the next update
+  applies cooldown. Its checkpoint excludes the fetched-but-untrained next group.
+- **First cooldown:** the first completed update in the decay phase (or the floor
+  if a large token group jumps directly past the decay horizon).
+- **Recovery:** every N training evaluations, configurable in the setup. The
+  default is 100; use 50 for more frequent recovery or 200 for less save/upload
+  overhead. With evaluation every 5 updates, these are roughly 250/500/1,000
+  update intervals. The actual elapsed time depends on training/evaluation speed.
+
+Milestone evaluations are added between regular evaluations as needed. If the
+last peak update was already evaluated, those metrics are reused; the evaluation
+counter does not increment twice. Counts and milestone markers survive resume.
+For token schedules, boundaries occur at whole optimizer-update groups, using
+actual nonignored target counts. No extra partial optimizer step is introduced.
+A zero/very short peak phase may contain no update at exactly peak LR; no peak
+snapshot is invented in that case. The first cooldown snapshot is still saved.
+If training ends before reaching cooldown, the final checkpoint is saved and
+cooldown milestones wait until that boundary is reached in a continued run.
+
+The setup enables milestone saves and intermediate Hub uploads by default.
+Each snapshot lives under `<UTC-run-id>/checkpoints/<kind>_eval_..._update_.../`
+and contains `model.pth` plus `metrics.json`. The existing checkpoint picker finds
+these nested model files. Three newest recovery snapshots are kept locally by
+default; the three milestone snapshots are separate. Older uploaded snapshots
+remain on the Hub. Pending upload failures retain local files and are retried
+on later saves and at training exit. Disk/save failures stop training at a safe
+boundary rather than claiming that a snapshot was saved. Set recovery interval
+0 to disable periodic saves; milestone saves and uploads have separate controls.
+
+Library usage (callbacks and output paths must be supplied again on resume):
+
+```python
+from decoder.automatic_checkpoints import AutomaticCheckpointer
+
+checkpointer = AutomaticCheckpointer(
+    "checkpoints/my-run", run_id="my-run", every_evals=100, keep_recovery=3,
+    metadata=data_recipe,  # Current source range/tokenizer/packing recipe.
+)
+model.train(train_loader, val_loader, num_epochs=1,
+            on_evaluation=checkpointer, checkpoint_lr_milestones=True,
+            warmup_tokens=6_500_000, lr_sustain_tokens=100_000_000,
+            lr_decay="cosine", decay_tokens=141_500_000)
+```
+
+Optional `api=HfApi(...)` and `repo_id="owner/model"` enable intermediate Hub
+uploads for library callers. Atomic checkpoint replacement is unchanged.
