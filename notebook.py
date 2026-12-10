@@ -78,10 +78,11 @@ def _(code_repo):
     from decoder.training_session import continuation_plan, source_text_rows
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
+    from decoder.schedules import LearningRateSchedule
     return (
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
-        ByteTokenizer, calc_metrics_loader,
+        ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
     )
 
 
@@ -154,6 +155,21 @@ def _(mo):
         "n_layers": mo.ui.number(start=1, value=14, label="Layers (fresh only)"),
         "tokenizer": mo.ui.dropdown(["gpt2", "byte-utf8"], value="gpt2", label="Tokenizer (fresh only)"),
         "learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="Learning rate (fresh only)"),
+        "optimizer_type": mo.ui.dropdown(["muon", "adamw"], value="muon", label="Optimizer (fresh only)"),
+        "weight_decay": mo.ui.number(start=0, value=0.1, label="Weight decay (fresh only)"),
+        "muon_learning_rate": mo.ui.number(start=0.000001, value=0.02, label="Muon matrix learning rate (fresh only)"),
+        "lr_decay": mo.ui.dropdown(["cosine", "constant"], value="cosine", label="LR schedule (fresh only)"),
+        "warmup_tokens": mo.ui.number(start=0, value=6_500_000, label="Warmup tokens; 0 disables (fresh only)"),
+        "sustain_tokens": mo.ui.number(start=0, value=100_000_000, label="Tokens at peak LR after warmup; cosine only (fresh only)"),
+        "cooldown_tokens": mo.ui.number(start=1, value=35_000_000, label="Cosine cooldown duration in tokens (fresh only)"),
+        "min_lr_ratio": mo.ui.number(start=0, stop=1, step=0.01, value=1/3, label="Final LR / peak LR; cosine only (fresh only)"),
+        "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=0.1, label="Dropout (fresh only)"),
+        "adaptive_clip": mo.ui.checkbox(value=True, label="Adaptive gradient clipping (fresh only)"),
+        "clip_multiplier": mo.ui.number(start=0.01, value=3.0, label="Clipping multiplier (fresh only)"),
+        "clip_window": mo.ui.number(start=1, value=100, label="Clipping history window (fresh only)"),
+        "clip_min_history": mo.ui.number(start=1, value=20, label="Clipping minimum history (fresh only)"),
+        "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates (fresh only)"),
+        "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
         "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
@@ -172,7 +188,7 @@ def _(mo, settings):
 
 @app.cell
 def _(
-    PACKING_SCHEMA_VERSION, checkpoint_picker, checkpoint_revision,
+    LearningRateSchedule, PACKING_SCHEMA_VERSION, checkpoint_picker, checkpoint_revision,
     continuation_plan, deepcopy, hf_api, hf_token, hub, json, legacy_recipe,
     mo, mode, prepare_button, repo_input, settings, torch, version,
 ):
@@ -230,10 +246,21 @@ def _(
         model_config = {key: int(_settings[key]) for key in
                         ("context_length", "emb_dim", "n_heads", "n_layers")}
         model_config.update(attention_backend="fa4", vocab_size=257 if _byte else 50257)
+        _cosine = _settings["lr_decay"] == "cosine"
+        _warmup = int(_settings["warmup_tokens"])
+        _sustain = int(_settings["sustain_tokens"]) if _cosine else 0
+        _horizon = _warmup + _sustain + int(_settings["cooldown_tokens"]) if _cosine else 0
         training_config = {
-            "learning_rate": _settings["learning_rate"],
-            "accumulation_steps": int(_settings["accumulation_steps"]),
+            key: _settings[key] for key in (
+                "learning_rate", "optimizer_type", "weight_decay", "muon_learning_rate",
+                "lr_decay", "min_lr_ratio", "drop_rate", "adaptive_clip", "clip_multiplier")
         }
+        training_config.update({key: int(_settings[key]) for key in (
+            "accumulation_steps", "clip_window", "clip_min_history", "eval_freq", "eval_iter")})
+        training_config.update(warmup_tokens=_warmup, lr_sustain_tokens=_sustain,
+                               decay_tokens=_horizon)
+        LearningRateSchedule(**{key: training_config[key] for key in (
+            "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None
         saved_loader_specs = None
     run_plan = {"recipe": data_recipe, "model_path": model_path, "new_data": new_data,
@@ -242,7 +269,10 @@ def _(
                 "saved_loader_specs": saved_loader_specs,
                 "resume_epoch_target": (saved_progress["epoch"] + 1 if saved_progress else None)}
     mo.md(f"**Plan:** {'next unseen chunk' if new_data else 'resume current chunk' if model_path else 'fresh run'}\n\n"
-          f"Source rows: `{data_recipe['source_range']}`\n\nSaved progress: `{saved_progress}`")
+          f"Source rows: `{data_recipe['source_range']}`\n\nSaved progress: `{saved_progress}`\n\n"
+          f"LR schedule: `{ {key: training_config.get(key) for key in ('lr_decay', 'warmup_tokens', 'lr_sustain_tokens', 'decay_tokens', 'min_lr_ratio')} }`\n\n"
+          "Decay tokens above are the cumulative end of warmup + sustain + cooldown. "
+          "Constant LR ignores sustain/cooldown. Continued runs use saved training settings.")
     return (run_plan,)
 
 
@@ -571,12 +601,7 @@ def _(
             model.checkpoint_metadata = deepcopy(_recipe)
             train_results = model.train(
                 train_loader, val_loader, num_epochs=1,
-                optimizer_type="muon", learning_rate=run_plan["training"]["learning_rate"],
-                accumulation_steps=run_plan["training"]["accumulation_steps"],
-                warmup_tokens=6_500_000, lr_sustain_tokens=100_000_000,
-                decay_tokens=141_500_000, lr_decay="cosine", min_lr_ratio=1/3,
-                adaptive_clip=True, clip_multiplier=3., clip_window=100,
-                clip_min_history=20, bpb_eval=_bpb)
+                bpb_eval=_bpb, **run_plan["training"])
     finally:
         # Also retain the current source recipe on a safely interrupted run.
         if model.training_state:

@@ -872,3 +872,12 @@ samplers cannot resume through this notebook. Tokenizer/library and packing
 schema mismatches produce errors rather than silently changing the recipe.
 Continuation preserves the saved LR schedule, including its floor after the
 original decay horizon; fresh-run tuning controls do not override it.
+
+
+Fresh-run settings also expose optimizer/weight decay, Muon matrix learning
+rate, dropout, token-based warmup, a cosine sustain phase, cooldown duration,
+minimum LR ratio, adaptive-clipping controls, and evaluation frequency/batches.
+The cooldown field is a duration: the cumulative `decay_tokens` horizon passed
+to training is warmup + sustain + cooldown. Constant LR supports warmup and
+ignores sustain/cooldown inputs. Defaults retain the previous 6.5M warmup,
+100M sustain, 35M cooldown and one-third minimum LR ratio.
