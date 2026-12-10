@@ -798,3 +798,34 @@ Source-range metadata alone does not establish that all selected rows were
 trained. Older checkpoints cannot reconstruct missing source offsets.
 `train_gpt.ipynb` demonstrates pinned source loading and this continuation flow;
 set `CHECKPOINT_PATH` to continue a saved run.
+
+### Persistent performance history
+
+Full checkpoints preserve `model.evaluation_history` inside
+`training_state['evaluation_history']`. Each scheduled validation evaluation
+records loss, token accuracy (fraction), perplexity, optional bits per byte,
+training loss/perplexity, per-position losses, zero-based epoch, optimizer update,
+and cumulative scored tokens. `resume()` appends to this history, including when
+using `new_data=True`. BPB is `None` when no `bpb_eval` is supplied; it is not byte
+accuracy. Supply the same fixed raw texts/tokenizer on each call for comparable
+BPB. Comparisons also require consistent validation data and evaluation settings.
+The notebook enables BPB on the first 64 validation documents.
+
+Record final held-out metrics before saving:
+
+```python
+model.record_evaluation(
+    {"loss": test_loss, "accuracy": test_accuracy,
+     "perplexity": test_perplexity},
+    split="test", metadata={"dataset": "held-out-set-v1"},
+)
+model.save_checkpoint("run.pth")
+history = model.evaluation_history
+```
+
+Existing `training_history` (per-update loss, learning rates, throughput, etc.)
+and `training_results` remain available and saved. Older checkpoints retain
+those original metrics; named evaluation records start with the next evaluation.
+Weights-only exports do not contain metrics. Reset/cleanup discards retained
+checkpoint state, so save first. No additional metrics evaluation pass is added
+by the history recording itself.

@@ -77,6 +77,38 @@ class ResumeTests(unittest.TestCase):
                 next_path = restored.save_checkpoint(Path(directory) / 'again')
                 self.assertEqual(torch.load(next_path, weights_only=True)['metadata'], {'dataset': 'fixed'})
 
+    def test_named_metrics_and_heldout_results_survive_file_and_new_data_resume(self):
+        decoder = self.make_decoder()
+        options = self.options('adamw')
+        options['num_epochs'] = 1
+        with patch('decoder.model.evaluate_bpb', return_value=1.25):
+            decoder.train(*self.loaders(), **options, bpb_eval=(['fixed text'], object()))
+        before = copy.deepcopy(decoder.evaluation_history)
+        self.assertTrue(before)
+        self.assertEqual(before[0]['bits_per_byte'], 1.25)
+        self.assertEqual(before[0]['loss'], decoder.training_results[2][0])
+        self.assertEqual(before[0]['accuracy'], decoder.training_results[5][0])
+        decoder.record_evaluation({'loss': 2., 'accuracy': .25, 'perplexity': 7.389},
+                                  metadata={'dataset': 'heldout'})
+        with tempfile.TemporaryDirectory() as directory:
+            path = decoder.save_checkpoint(Path(directory) / 'metrics')
+            payload = torch.load(path, weights_only=True)
+            saved = payload['training_state']['evaluation_history']
+            self.assertEqual(saved[-1]['split'], 'test')
+            self.assertEqual(saved[-1]['metadata']['dataset'], 'heldout')
+            restored = self.make_decoder()
+            restored.resume(path, *self.loaders(), new_data=True)
+            self.assertGreater(len(restored.evaluation_history), len(saved))
+            for old, actual in zip(saved, restored.evaluation_history):
+                for key in ('split', 'epoch', 'update', 'scored_tokens', 'loss', 'accuracy'):
+                    self.assertEqual(old[key], actual[key])
+            self.assertIsNone(restored.evaluation_history[-1]['bits_per_byte'])
+            self.assertGreater(restored.evaluation_history[-1]['scored_tokens'],
+                               saved[-1]['scored_tokens'])
+            path = restored.save_checkpoint(Path(directory) / 'again')
+            self.assertEqual(len(torch.load(path, weights_only=True)['training_state']
+                                 ['evaluation_history']), len(restored.evaluation_history))
+
     def test_epoch_boundary_extension_and_in_memory_continuation(self):
         baseline = self.make_decoder()
         baseline.train(*self.loaders(), **self.options('adamw'))

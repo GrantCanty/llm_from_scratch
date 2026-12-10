@@ -198,7 +198,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                               lr_schedule=schedule.state_dict(),
                               adaptive_clipping=clipper.state_dict(),
                               loader_specs=dict(train=loader_spec(train_loader), val=loader_spec(val_loader)),
-                              examples_consumed=prior.get('examples_consumed', 0) if prior else 0)
+                              examples_consumed=prior.get('examples_consumed', 0) if prior else 0,
+                              evaluation_history=cpu_snapshot(prior.get('evaluation_history', [])) if prior else [])
         results()
 
     # Release local snapshots/graphs even when a notebook retains a traceback.
@@ -301,6 +302,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 if global_step % eval_freq == 0:
                     with evaluation_view(train_loader), evaluation_view(val_loader):
                         train_loss, train_loss_by_pos, val_loss, val_loss_by_pos, val_perplexity, val_accuracy = evaluate_model(model, train_loader, val_loader, device, eval_iter)
+                    val_bpb = None
                     if bpb_eval is not None:
                         texts, tokenizer = bpb_eval
                         val_bpb = evaluate_bpb(model, texts, tokenizer)
@@ -319,6 +321,22 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
 
                     val_loss_by_pos_list.append(val_loss_by_pos.detach().cpu())
 
+                    if training_state is not None:
+                        training_state['evaluation_history'].append({
+                            'split': 'validation', 'epoch': epoch,
+                            'update': global_step + 1, 'scored_tokens': tokens_seen,
+                            'train_loss': train_loss,
+                            'train_perplexity': math.exp(train_loss),
+                            'loss': val_loss, 'perplexity': val_perplexity,
+                            'accuracy': val_accuracy, 'bits_per_byte': val_bpb,
+                            'train_loss_by_pos': train_loss_by_pos.detach().cpu().clone(),
+                            'loss_by_pos': val_loss_by_pos.detach().cpu().clone(),
+                            'eval_batches': eval_iter,
+                        })
+                    if update_history is not None:
+                        update_history[-1].update(
+                            train_loss=train_loss, val_loss=val_loss,
+                            val_perplexity=val_perplexity, val_accuracy=val_accuracy)
                     peak_reserves.append(peak_reserved)
 
                     lr_summary = ', '.join(

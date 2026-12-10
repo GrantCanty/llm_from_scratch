@@ -338,6 +338,31 @@ class Decoder():
         self.checkpoint_metadata = {}
         # CPU histories/results remain available for plotting.
 
+    @property
+    def evaluation_history(self):
+        """Named evaluation records accumulated across full-checkpoint resumes.
+
+        Epochs are zero-based; accuracy is a token fraction, BPB is bits/byte.
+        Legacy checkpoints retain their original training_results; named records
+        begin with the first evaluation performed by this version.
+        """
+        return (getattr(self, 'training_state', None) or {}).get('evaluation_history', [])
+
+    def record_evaluation(self, metrics, *, split='test', metadata=None):
+        """Attach held-out metrics to retained state before save_checkpoint().
+
+        Metrics may include loss, accuracy, perplexity, bits_per_byte and counts.
+        Call after train/resume; reset/cleanup discards this checkpoint state.
+        """
+        if not getattr(self, 'training_state', None):
+            raise RuntimeError('Train or resume before recording evaluation metrics')
+        record = dict(metrics)
+        record.update(split=split, epoch=self.training_state['epoch'],
+                      update=self.training_state['updates'],
+                      scored_tokens=self.training_state['scored_tokens'],
+                      metadata=metadata or {})
+        self.training_state.setdefault('evaluation_history', []).append(cpu_snapshot(record))
+
     def set_data_metadata(self, *, source_range, dataset, tokenizer,
                           preprocessing=None, packing=None, prepared_dataset=None):
         """Register the data recipe for subsequent full checkpoints.
