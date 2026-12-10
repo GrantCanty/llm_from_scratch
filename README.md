@@ -841,20 +841,20 @@ the default data cache (`/marimo/.training-cache`) and checkpoint directory
 cleared when the bootstrap cell reruns, and the new Git revision is printed.
 Commit and push the notebook support modules to GitHub before using this flow.
 FA4 setup retains the existing SM120 patches and installs dependencies whenever
-you press Prepare selected run, for both fresh and continued training. Fresh
+you accept the setup, for both fresh and continued training. Fresh
 models always use FA4.
 
 1. Choose **Start from scratch** or **Continue training**. For continuation,
    enter the model repository (default `cheoso/gpt_test`) and select a full
    checkpoint file. `HF_TOKEN_1`, `HF_TOKEN`, or the cached Hub login provides
    authentication. Model and dataset revisions are pinned to commits.
-2. Apply run settings and press **Prepare selected run**. Fresh runs use one
+2. Press **Accept setup and train**. Fresh runs use one
    epoch of FineWeb `CC-MAIN-2013-20`; validation uses `CC-MAIN-2013-48`.
    Continuation restores the saved source/tokenizer/packing and loader settings.
    Interrupted chunks retain their original range; completed chunks advance
    to the next range using the requested new document count. Document counts
    approximate token budgets; the summary reports actual scored tokens.
-3. Press **Train**. Full checkpoints include data provenance and accumulated
+3. Preparation and training start automatically. Full checkpoints include data provenance and accumulated
    metrics. Safe interruptions also save retained state; incomplete optimizer
    updates require recovery from the previous checkpoint. Full validation and
    held-out test evaluation run automatically afterward, show loss/perplexity/

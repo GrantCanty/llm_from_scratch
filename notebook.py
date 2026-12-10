@@ -101,7 +101,8 @@ def _(mo):
 
     Source rows give an approximate token budget. The prepared-data summary
     below shows the actual scored tokens. Cached preparation is reused when
-    available. Training starts only when you press **Train**.
+    available. Accept the setup to automatically prepare data, train, evaluate,
+    save metrics and upload the run.
     """)
     return
 
@@ -176,26 +177,18 @@ def _(mo):
         "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
-    }).form(submit_button_label="Apply run settings")
+    }).form(submit_button_label="Accept setup and train")
     settings
     return (settings,)
-
-
-@app.cell
-def _(mo, settings):
-    mo.stop(settings.value is None, mo.md("Apply the run settings to continue."))
-    prepare_button = mo.ui.run_button(label="Prepare selected run")
-    prepare_button
-    return (prepare_button,)
 
 
 @app.cell
 def _(
     LearningRateSchedule, PACKING_SCHEMA_VERSION, checkpoint_picker, checkpoint_revision,
     continuation_plan, deepcopy, hf_api, hf_token, hub, json, legacy_recipe,
-    mo, mode, prepare_button, repo_input, settings, torch, version,
+    mo, mode, repo_input, settings, torch, version,
 ):
-    mo.stop(not prepare_button.value)
+    mo.stop(settings.value is None, mo.md("Accept the setup to start training."))
     _settings = settings.value
     model_path = None
     new_data = False
@@ -393,14 +386,11 @@ def _(cache_root, mo, np, tokenized_train, train_loader):
     mo.output.append(mo.md(f"**Prepared:** {len(tokenized_train):,} sequences, {len(train_loader):,} batches, "
           f"{prepared_scored_tokens:,} scored tokens per full pass ({prepared_scored_tokens / 1e9:.3f}B). "
           "An interrupted run trains only its remaining suffix."))
-    train_button = mo.ui.run_button(label="Train")
-    train_button
-    return prepared_scored_tokens, train_button
+    return (prepared_scored_tokens,)
 
 
 @app.cell
-def _(Path, importlib, mo, prepare_button, subprocess, sys):
-    mo.stop(not prepare_button.value)
+def _(Path, importlib, run_plan, subprocess, sys):
     repo = Path("/tmp/flash-attn-4-sm120")
     libs = Path("/tmp/py-libs")
     cache = Path("/tmp/pip-cache")
@@ -570,10 +560,9 @@ def _(Path, importlib, mo, prepare_button, subprocess, sys):
 @app.cell
 def _(
     Decoder, Path, code_revision, datetime, deepcopy, fa4, mo, prepared_scored_tokens, recipe, run_plan,
-    tokenized_train, tokenizer, train_button, train_data, train_loader,
+    tokenized_train, tokenizer, train_data, train_loader,
     val_data, val_loader, write_run_metrics,
 ):
-    mo.stop(not train_button.value)
     _cfg = run_plan["config"]
     _kernel = fa4.flash_attn_func
     if run_plan["model_path"] is None:
