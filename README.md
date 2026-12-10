@@ -856,8 +856,13 @@ models always use FA4.
    approximate token budgets; the summary reports actual scored tokens.
 3. Press **Train**. Full checkpoints include data provenance and accumulated
    metrics. Safe interruptions also save retained state; incomplete optimizer
-   updates require recovery from the previous checkpoint. Final held-out test
-   evaluation has its own button and persists its metrics to the same file.
+   updates require recovery from the previous checkpoint. Full validation and
+   held-out test evaluation run automatically afterward, show loss/perplexity/
+   token accuracy/BPB, and save the final checkpoint and `metrics.json`.
+4. The completed run uploads automatically to the model repository entered at
+   the top, under a unique UTC date/time folder containing `model.pth` and
+   `metrics.json`. The token needs write access to that existing repository.
+   If upload fails, rerun only the upload cell; local artifacts remain available.
 
 Keep `.training-cache` on persistent storage to reuse downloaded source chunks
 and packed datasets. Missing caches are rebuilt from the pinned source recipe.
@@ -873,7 +878,6 @@ schema mismatches produce errors rather than silently changing the recipe.
 Continuation preserves the saved LR schedule, including its floor after the
 original decay horizon; fresh-run tuning controls do not override it.
 
-
 Fresh-run settings also expose optimizer/weight decay, Muon matrix learning
 rate, dropout, token-based warmup, a cosine sustain phase, cooldown duration,
 minimum LR ratio, adaptive-clipping controls, and evaluation frequency/batches.
@@ -881,3 +885,24 @@ The cooldown field is a duration: the cumulative `decay_tokens` horizon passed
 to training is warmup + sustain + cooldown. Constant LR supports warmup and
 ignores sustain/cooldown inputs. Defaults retain the previous 6.5M warmup,
 100M sustain, 35M cooldown and one-third minimum LR ratio.
+
+
+Each run is saved locally and on the Hub with this layout:
+
+```text
+2026-12-10_15-30-00-123456_UTC/
+    model.pth
+    metrics.json
+```
+
+The JSON contains final loss metrics, per-position losses, token accuracy,
+perplexity, BPB, source/training configuration, and cumulative evaluation and
+update histories across resumes. Nonfinite values are represented as JSON null.
+Validation and test token metrics cover their loaders; BPB uses the configured
+fixed raw-text prefix (64 documents by default). Training loss in the final
+summary is the latest scheduled training evaluation. Evaluation preserves
+training RNG and loader-generator state. Each held-out record includes
+`evaluated_tokens` separately from cumulative training `scored_tokens`.
+The notebook displays loss curves and a final metric table, then links to the
+uploaded folder. Upload uses a single folder commit for the checkpoint and JSON;
+it can be retried without repeating training or evaluation.

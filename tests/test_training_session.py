@@ -88,3 +88,128 @@ class TrainingSessionTests(unittest.TestCase):
         self.assertEqual(load.call_args.args, ('repo', 'config'))
         self.assertEqual(load.call_args.kwargs['revision'], 'commit')
         self.assertTrue(load.call_args.kwargs['streaming'])
+
+
+class RunArtifactsTests(unittest.TestCase):
+    def test_strict_json_keeps_history_and_converts_tensors_and_nonfinite_values(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import numpy as np
+        import torch
+        from decoder.training_session import write_run_metrics, upload_run
+        from unittest.mock import Mock
+
+        decoder = SimpleNamespace(
+            evaluation_history=[dict(split='validation', loss=2., accuracy=.25,
+                perplexity=7.389, bits_per_byte=1.5, loss_by_pos=torch.tensor([2., float('nan')]),
+                train_loss=1.8, train_perplexity=6.05)],
+            training_state=dict(epoch=1, epoch_complete=True, updates=12, scored_tokens=500),
+            checkpoint_metadata={'source_range': dict(start_row=30, row_count=20)},
+            GPT_CONFIG={'context_length': 2, 'flash_attn_func': lambda: None},
+            training_config={'learning_rate': .001},
+            training_history=[{'loss': np.float32(2.), 'grad_norm': float('inf')}],
+            training_results=([2.],),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            report = write_run_metrics(decoder, folder / 'metrics.json', run_id='date-time-UTC',
+                                       status='evaluated')
+            loaded = json.loads((folder / 'metrics.json').read_text())
+            self.assertEqual(loaded, report)
+            self.assertEqual(loaded['evaluation_history'][0]['loss_by_pos'], [2., None])
+            self.assertIsNone(loaded['training_history'][0]['grad_norm'])
+            self.assertNotIn('flash_attn_func', loaded['model_config'])
+            self.assertEqual(loaded['summary']['train']['loss'], 1.8)
+            api = Mock()
+            with self.assertRaises(FileNotFoundError):
+                upload_run(api, 'owner/model', folder, 'date-time-UTC')
+            api.upload_folder.assert_not_called()
+            (folder / 'model.pth').write_bytes(b'checkpoint')
+            upload_run(api, 'owner/model', folder, 'date-time-UTC')
+            kwargs = api.upload_folder.call_args.kwargs
+            self.assertEqual(kwargs['path_in_repo'], 'date-time-UTC')
+            self.assertEqual(kwargs['allow_patterns'], ['model.pth', 'metrics.json'])
+            self.assertEqual(kwargs['repo_id'], 'owner/model')
+
+    def test_evaluation_preserves_rng_loader_state_and_model_mode(self):
+        import torch
+        from tests.test_resume import ResumeTests
+        from decoder.tokenizers import ByteTokenizer
+        from decoder.training_session import evaluate_split
+        fixture = ResumeTests()
+        decoder = fixture.make_decoder()
+        decoder.GPT_CONFIG['vocab_size'] = 257
+        decoder.reset_weights()
+        loader = fixture.loaders()[1]
+        rng = torch.get_rng_state().clone()
+        generator = loader.generator.get_state().clone()
+        metrics = evaluate_split(decoder, loader, ['Hi', 'Ok'], ByteTokenizer(), bpb_rows=1)
+        self.assertTrue(decoder.decoder_model.training)
+        torch.testing.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
+        torch.testing.assert_close(loader.generator.get_state(), generator, rtol=0, atol=0)
+        self.assertEqual(metrics['bpb_documents'], 1)
+        self.assertGreater(metrics['scored_tokens'], 0)
+        self.assertGreater(metrics['bits_per_byte'], 0)
+
+    def test_notebook_automatically_evaluates_exports_and_uploads(self):
+        import ast
+        import copy
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import torch
+        import datasets
+        from torch.utils.data import DataLoader
+        from tests.test_resume import ResumeTests
+        from decoder.packing import pack_dataset, CausalLMCollator
+        from decoder.tokenizers import ByteTokenizer
+        from decoder.training_session import evaluate_split, write_run_metrics, upload_run
+
+        def cell_with(argument):
+            tree = ast.parse((Path(__file__).parents[1] / 'notebook.py').read_text())
+            cell = copy.deepcopy(next(node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and argument in [a.arg for a in node.args.args]))
+            cell.decorator_list = []
+            namespace = {}
+            exec(compile(ast.Module(body=[cell], type_ignores=[]), 'notebook.py', 'exec'), namespace)
+            return namespace['_']
+
+        fixture = ResumeTests()
+        model = fixture.make_decoder()
+        model.GPT_CONFIG['vocab_size'] = 257
+        model.reset_weights()
+        model.train(*fixture.loaders(), 1, max_updates=1)
+        raw = datasets.Dataset.from_dict({'text': ['Hi', 'Ok']})
+        tokenizer = ByteTokenizer()
+        spec = dict(repo='test-source', config=None, split='train', revision='fixed',
+                    language='English', row_count=2, text_column='text')
+        model.checkpoint_metadata = {'test': spec, 'bpb_eval': {'rows': 1}}
+        recipe = dict(validation=spec, packing=dict(context_length=3, eot_id=256),
+                      loading=dict(validation_batch_size=2))
+        stream = SimpleNamespace(filter=lambda fn: SimpleNamespace(
+            take=lambda count: [{'text': 'Hi', 'language': 'English'},
+                                {'text': 'Ok', 'language': 'English'}]))
+        fake_mo = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kwargs = dict(CausalLMCollator=CausalLMCollator, DataLoader=DataLoader,
+                cache_root=root, checkpoint_path=str(root / 'model.pth'), code_revision='code-sha',
+                datasets=datasets, evaluate_split=evaluate_split, hf_api=Mock(), hf_token=None,
+                metrics_path=str(root / 'metrics.json'), mo=fake_mo, model=model,
+                pack_dataset=pack_dataset, recipe=recipe, run_id='date-time-UTC', tokenizer=tokenizer,
+                val_data=raw, val_loader=fixture.loaders()[1], write_run_metrics=write_run_metrics)
+            with patch('datasets.load_dataset', return_value=stream):
+                report, = cell_with('evaluate_split')(**kwargs)
+            self.assertEqual(report['status'], 'evaluated')
+            self.assertIn('validation', report['summary'])
+            self.assertIn('test', report['summary'])
+            self.assertGreater(report['summary']['test']['evaluated_tokens'], 0)
+            saved = torch.load(root / 'model.pth', weights_only=True)
+            self.assertEqual(saved['training_state']['evaluation_history'][-1]['split'], 'test')
+            api = Mock()
+            cell_with('upload_run')(report, fake_mo, root, 'date-time-UTC',
+                                    {'upload_repo': 'owner/model'}, api, upload_run)
+            self.assertEqual(api.upload_folder.call_count, 1)

@@ -83,3 +83,111 @@ def source_text_rows(repo, config, split, revision, start_row, row_count, text_c
                                    streaming=True, token=token)
     for row in stream.skip(start_row).take(row_count):
         yield {text_column: row[text_column]}
+
+
+def evaluate_split(decoder, loader, texts, tokenizer, *, bpb_rows=64):
+    """Evaluate without changing training RNG, loader generators, or model mode."""
+    import math
+    from .checkpoint import (rng_state, restore_rng_state, loader_generator_state,
+                             restore_loader_generators)
+    from .sampling import evaluation_view
+    from .utils import calc_metrics_loader
+    from .evaluation import evaluate_bpb
+
+    before_rng = rng_state(decoder.device)
+    before_generators = loader_generator_state(loader)
+    was_training = decoder.decoder_model.training
+    decoder.decoder_model.eval()
+    try:
+        with evaluation_view(loader):
+            metrics = calc_metrics_loader(loader, decoder.decoder_model, decoder.device)
+        metrics['perplexity'] = (math.exp(metrics['loss']) if metrics['loss'] < 709
+                                 else float('inf'))
+        metrics['bits_per_byte'] = evaluate_bpb(decoder.decoder_model, texts[:bpb_rows], tokenizer)
+        metrics['bpb_documents'] = min(len(texts), bpb_rows)
+        return metrics
+    finally:
+        decoder.decoder_model.train(was_training)
+        restore_loader_generators(loader, before_generators)
+        restore_rng_state(before_rng, decoder.device)
+
+
+def write_run_metrics(decoder, path, *, run_id, status, code_revision=None):
+    """Write portable strict JSON, including cumulative history from earlier runs."""
+    import json
+    import math
+    import os
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    import torch
+
+    def portable(value):
+        if isinstance(value, torch.Tensor):
+            return portable(value.detach().cpu().tolist())
+        if isinstance(value, np.ndarray):
+            return portable(value.tolist())
+        if isinstance(value, np.generic):
+            return portable(value.item())
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, dict):
+            return {str(key): portable(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [portable(item) for item in value]
+        if value is None or isinstance(value, (str, bool, int, float)):
+            return value
+        raise TypeError(f'Unsupported metrics value: {type(value).__name__}')
+
+    history = decoder.evaluation_history
+    summary = {}
+    fields = ('loss', 'accuracy', 'perplexity', 'bits_per_byte', 'evaluated_tokens', 'bpb_documents')
+    for record in history:
+        summary[record['split']] = {key: record[key] for key in fields if key in record}
+        if 'train_loss' in record:
+            summary['train'] = {'loss': record['train_loss'],
+                                'perplexity': record.get('train_perplexity')}
+    state = decoder.training_state
+    report = portable({
+        'format': 'llm_by_scratch.run_metrics', 'format_version': 1,
+        'run_id': run_id, 'status': status, 'code_revision': code_revision,
+        'summary': summary,
+        'progress': {key: state.get(key) for key in (
+            'epoch', 'epoch_complete', 'updates', 'scored_tokens', 'examples_consumed')},
+        'metadata': decoder.checkpoint_metadata,
+        'model_config': {key: value for key, value in decoder.GPT_CONFIG.items()
+                         if key != 'flash_attn_func'},
+        'training_config': decoder.training_config,
+        'evaluation_history': history,
+        'training_history': decoder.training_history,
+        'legacy_evaluation_results': decoder.training_results,
+        'nonfinite_values': 'NaN and infinity are represented as null',
+    })
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False,
+                                         encoding='utf-8') as file:
+            temporary = file.name
+            json.dump(report, file, indent=2, allow_nan=False, ensure_ascii=False)
+            file.write('\n')
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+    return report
+
+
+def upload_run(api, repo_id, run_directory, run_id):
+    """Publish the checkpoint and metrics together in their own Hub run folder."""
+    from pathlib import Path
+    folder = Path(run_directory)
+    for filename in ('model.pth', 'metrics.json'):
+        if not (folder / filename).is_file():
+            raise FileNotFoundError(folder / filename)
+    return api.upload_folder(
+        repo_id=repo_id, repo_type='model', folder_path=str(folder), path_in_repo=run_id,
+        allow_patterns=['model.pth', 'metrics.json'],
+        commit_message=f'Save training run {run_id} with evaluation metrics',
+    )

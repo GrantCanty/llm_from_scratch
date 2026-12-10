@@ -75,7 +75,9 @@ def _(code_repo):
     from decoder import Decoder
     from decoder.packing import pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION
     from decoder.sampling import ResumableBatchSampler
-    from decoder.training_session import continuation_plan, source_text_rows
+    from decoder.training_session import (
+        continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run,
+    )
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
@@ -83,6 +85,7 @@ def _(code_repo):
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
+        evaluate_split, write_run_metrics, upload_run,
     )
 
 
@@ -107,7 +110,7 @@ def _(mo):
 def _(mo):
     mode = mo.ui.dropdown(["Start from scratch", "Continue training"],
                           value="Start from scratch", label="Training mode")
-    repo_input = mo.ui.text(value="cheoso/gpt_test", label="Hugging Face model repository")
+    repo_input = mo.ui.text(value="cheoso/gpt_test", label="Hugging Face model repository (load and upload)")
     model_revision = mo.ui.text(value="main", label="Model repository revision")
     mo.vstack([mode, repo_input, model_revision])
     return mode, repo_input, model_revision
@@ -266,6 +269,7 @@ def _(
     run_plan = {"recipe": data_recipe, "model_path": model_path, "new_data": new_data,
                 "config": model_config, "training": training_config,
                 "cache_dir": _settings["cache_dir"], "output_dir": _settings["output_dir"],
+                "upload_repo": repo_input.value.strip(),
                 "saved_loader_specs": saved_loader_specs,
                 "resume_epoch_target": (saved_progress["epoch"] + 1 if saved_progress else None)}
     mo.md(f"**Plan:** {'next unseen chunk' if new_data else 'resume current chunk' if model_path else 'fresh run'}\n\n"
@@ -565,9 +569,9 @@ def _(Path, importlib, mo, prepare_button, subprocess, sys):
 
 @app.cell
 def _(
-    Decoder, Path, datetime, deepcopy, fa4, mo, prepared_scored_tokens, recipe, run_plan,
+    Decoder, Path, code_revision, datetime, deepcopy, fa4, mo, prepared_scored_tokens, recipe, run_plan,
     tokenized_train, tokenizer, train_button, train_data, train_loader,
-    val_data, val_loader,
+    val_data, val_loader, write_run_metrics,
 ):
     mo.stop(not train_button.value)
     _cfg = run_plan["config"]
@@ -589,8 +593,11 @@ def _(
     _bpb = (val_data[:_recipe["bpb_eval"]["rows"]][recipe["validation"]["text_column"]], tokenizer)
     _directory = Path(run_plan["output_dir"]).expanduser()
     _directory.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = str(_directory / (datetime.datetime.now(datetime.timezone.utc)
-                          .strftime("%Y-%m-%d-%H-%M-%S-%f") + ".pth"))
+    run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S-%f_UTC")
+    run_directory = _directory / run_id
+    run_directory.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = str(run_directory / "model.pth")
+    metrics_path = str(run_directory / "metrics.json")
     try:
         if run_plan["model_path"] is not None:
             train_results = model.resume(
@@ -608,15 +615,18 @@ def _(
             model.checkpoint_metadata.update(deepcopy(_recipe))
             if model.training_state.get("checkpoint_safe"):
                 model.save_checkpoint(checkpoint_path)
-                print(f"Full checkpoint saved: {checkpoint_path}")
+                write_run_metrics(model, metrics_path, run_id=run_id,
+                    status="training_complete" if model.training_state.get("epoch_complete") else "interrupted",
+                    code_revision=code_revision)
+                print(f"Full checkpoint and metrics saved: {run_directory}")
             else:
                 print("Update was interrupted before a safe boundary. Resume the previous checkpoint.")
     mo.md(f"Training finished. Full checkpoint: `{checkpoint_path}`")
-    return checkpoint_path, model, train_results
+    return checkpoint_path, metrics_path, model, run_directory, run_id, train_results
 
 
 @app.cell
-def _(model, mo, train_results):
+def _(final_report, model, mo, train_results):
     import matplotlib.pyplot as plt
     _tokens = train_results[6]
     _fig, _axes = plt.subplots(1, 3, figsize=(15, 4), constrained_layout=True)
@@ -639,46 +649,59 @@ def _(model, mo, train_results):
 
 
 @app.cell
-def _(mo, model):
-    test_button = mo.ui.run_button(label="Evaluate held-out test data and save metrics")
-    test_button
-    return (test_button,)
-
-
-@app.cell
 def _(
-    CausalLMCollator, DataLoader, cache_root, calc_metrics_loader, checkpoint_path,
-    datasets, hf_api, math, mo, model, pack_dataset, recipe, test_button, tokenizer,
+    CausalLMCollator, DataLoader, cache_root, checkpoint_path, code_revision,
+    datasets, evaluate_split, hf_api, hf_token, metrics_path, mo, model,
+    pack_dataset, recipe, run_id, tokenizer, val_data, val_loader, write_run_metrics,
 ):
-    mo.stop(not test_button.value)
+    # Automatically evaluate validation and held-out test data after training.
     _spec = model.checkpoint_metadata.get("test") or {
         "repo": "PleIAs/common_corpus", "config": None, "split": "train",
         "revision": hf_api.dataset_info("PleIAs/common_corpus").sha,
         "language": "English", "row_count": 60_000, "text_column": "text",
     }
     _stream = datasets.load_dataset(_spec["repo"], _spec["config"], split=_spec["split"],
-                                    revision=_spec["revision"], streaming=True)
+                                    revision=_spec["revision"], streaming=True, token=hf_token)
     _stream = _stream.filter(lambda row: row["language"] == _spec["language"])
     _test_data = datasets.Dataset.from_list(list(_stream.take(_spec["row_count"])))
     _packing = recipe["packing"]
     _packed = pack_dataset(_test_data, tokenizer, _packing["context_length"],
         eot_id=_packing["eot_id"], text_column=_spec["text_column"],
+        tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
         cache_dir=str(cache_root / "packed"))
     _loader = DataLoader(_packed, batch_size=recipe["loading"]["validation_batch_size"],
         collate_fn=CausalLMCollator(_packing["context_length"], _packing["eot_id"]))
-    _was_training = model.decoder_model.training
-    model.decoder_model.eval()
-    try:
-        _metrics = calc_metrics_loader(_loader, model.decoder_model, model.device)
-    finally:
-        model.decoder_model.train(_was_training)
-    _metrics["perplexity"] = math.exp(_metrics["loss"])
-    model.record_evaluation(_metrics, split="test", metadata=_spec)
+    _bpb_rows = model.checkpoint_metadata.get("bpb_eval", {}).get("rows", 64)
+    for _split, _eval_loader, _data, _source in (
+        ("validation", val_loader, val_data, recipe["validation"]),
+        ("test", _loader, _test_data, _spec),
+    ):
+        print(f"Evaluating {_split} automatically...")
+        _metrics = evaluate_split(model, _eval_loader,
+            _data[_source["text_column"]], tokenizer, bpb_rows=_bpb_rows)
+        model.record_evaluation(_metrics, split=_split, metadata=_source)
+        print(f"{_split}: loss={_metrics['loss']:.4f}, "
+              f"accuracy={_metrics['accuracy']:.2%}, perplexity={_metrics['perplexity']:.2f}, "
+              f"bits/byte={_metrics['bits_per_byte']:.4f}")
     model.checkpoint_metadata["test"] = _spec
     model.save_checkpoint(checkpoint_path)
-    mo.md(f"Test loss: {_metrics['loss']:.4f}; accuracy: {_metrics['accuracy']:.2%}; "
-          f"perplexity: {_metrics['perplexity']:.2f}. Metrics saved to `{checkpoint_path}`.")
-    return
+    final_report = write_run_metrics(model, metrics_path, run_id=run_id,
+                                     status="evaluated", code_revision=code_revision)
+    mo.vstack([
+        mo.md(f"**Final loss metrics** — results saved to `{metrics_path}`"),
+        mo.ui.table([{"split": split, **metrics} for split, metrics in final_report["summary"].items()]),
+    ])
+    return (final_report,)
+
+
+@app.cell
+def _(final_report, mo, run_directory, run_id, run_plan, hf_api, upload_run):
+    # This cell can be retried on its own if the network upload fails.
+    upload_commit = upload_run(hf_api, run_plan["upload_repo"], run_directory, run_id)
+    mo.md(f"**Uploaded checkpoint and metrics:** "
+          f"[{run_plan['upload_repo']}/{run_id}]"
+          f"(https://huggingface.co/{run_plan['upload_repo']}/tree/main/{run_id})")
+    return (upload_commit,)
 
 
 if __name__ == "__main__":

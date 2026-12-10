@@ -352,11 +352,15 @@ class Decoder():
         """Attach held-out metrics to retained state before save_checkpoint().
 
         Metrics may include loss, accuracy, perplexity, bits_per_byte and counts.
+        Supplied scored_tokens are stored as evaluated_tokens, separate from the
+        cumulative training scored_tokens attached to each record.
         Call after train/resume; reset/cleanup discards this checkpoint state.
         """
         if not getattr(self, 'training_state', None):
             raise RuntimeError('Train or resume before recording evaluation metrics')
         record = dict(metrics)
+        if 'scored_tokens' in record:
+            record['evaluated_tokens'] = record.pop('scored_tokens')
         record.update(split=split, epoch=self.training_state['epoch'],
                       update=self.training_state['updates'],
                       scored_tokens=self.training_state['scored_tokens'],
