@@ -130,7 +130,7 @@ class RunArtifactsTests(unittest.TestCase):
             upload_run(api, 'owner/model', folder, 'date-time-UTC')
             kwargs = api.upload_folder.call_args.kwargs
             self.assertEqual(kwargs['path_in_repo'], 'date-time-UTC')
-            self.assertEqual(kwargs['allow_patterns'], ['model.pth', 'metrics.json'])
+            self.assertEqual(kwargs['allow_patterns'], ['model.pth', 'metrics.json', '*.png'])
             self.assertEqual(kwargs['repo_id'], 'owner/model')
 
     def test_evaluation_preserves_rng_loader_state_and_model_mode(self):
@@ -208,6 +208,6 @@ class RunArtifactsTests(unittest.TestCase):
             saved = torch.load(root / 'model.pth', weights_only=True)
             self.assertEqual(saved['training_state']['evaluation_history'][-1]['split'], 'test')
             api = Mock()
-            cell_with('upload_run')(report, fake_mo, root, 'date-time-UTC',
+            cell_with('upload_run')(report, [], fake_mo, root, 'date-time-UTC',
                                     {'upload_repo': 'owner/model'}, api, upload_run)
             self.assertEqual(api.upload_folder.call_count, 1)

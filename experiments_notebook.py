@@ -175,13 +175,17 @@ def _(Path, api, code_revision, datetime, experiment_plan, fa4, run_experiments)
 
 
 @app.cell
-def _(comparison, experiment_directory, experiment_id, experiment_plan, mo):
+def _(Path, comparison, experiment_directory, experiment_id, experiment_plan, mo):
     import matplotlib.pyplot as plt
-    _rows = [{'model': 'baseline', **comparison['baseline_metrics'], 'loss_delta': 0.}]
+    _rows = [{'model': 'baseline', **comparison['baseline_metrics'], 'loss_delta': 0.,
+              'token_accuracy_percent': round(comparison['baseline_metrics']['token_accuracy'] * 100, 4)}]
     _rows.extend({'model': case['name'], **case['metrics'], 'loss_delta': case['loss_delta'],
                   'updates': case['updates'], 'scored_tokens': case['scored_tokens'],
-                  'matched_baseline_tokens': case['matched_baseline_tokens'], 'lr_phase': case['lr_phase']}
+                  'matched_baseline_tokens': case['matched_baseline_tokens'], 'lr_phase': case['lr_phase'],
+                  'token_accuracy_percent': round(case['metrics']['token_accuracy'] * 100, 4)}
                  for case in comparison['cases'] if 'metrics' in case)
+    _rows = [{key: value for key, value in row.items() if key not in ('accuracy', 'token_accuracy')}
+             for row in _rows]
     _fig, _axes = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
     for _axis, _metric, _title in zip(_axes, ['loss', 'bits_per_byte'], ['Validation loss', 'Bits per byte']):
         _axis.bar([row['model'] for row in _rows], [row[_metric] for row in _rows])
@@ -192,6 +196,14 @@ def _(comparison, experiment_directory, experiment_id, experiment_plan, mo):
                           'Loss/accuracy are tokenizer-dependent; use BPB when comparing tokenizers.'))
     mo.output.append(mo.ui.table(_rows))
     mo.output.append(_fig)
+    for _case in comparison['cases']:
+        if 'checkpoint' not in _case:
+            continue
+        mo.output.append(mo.md(f"### {_case['name']} — validation and training diagnostics"))
+        for _filename in ('validation_metrics.png', 'training_diagnostics.png', 'validation_loss_by_position.png'):
+            _path = Path(_case['checkpoint']).parent / _filename
+            if _path.exists():
+                mo.output.append(mo.image(src=_path, caption=_filename))
     if experiment_plan['settings']['upload']:
         mo.output.append(mo.md(f"[Uploaded experiment](https://huggingface.co/{experiment_plan['repo']}/tree/main/{experiment_id})"))
     return

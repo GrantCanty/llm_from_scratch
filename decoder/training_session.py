@@ -141,17 +141,22 @@ def write_run_metrics(decoder, path, *, run_id, status, code_revision=None):
 
     history = decoder.evaluation_history
     summary = {}
-    fields = ('loss', 'accuracy', 'perplexity', 'bits_per_byte', 'evaluated_tokens', 'bpb_documents')
+    fields = ('loss', 'accuracy', 'token_accuracy', 'perplexity', 'bits_per_byte', 'evaluated_tokens', 'bpb_documents')
     for record in history:
         summary[record['split']] = {key: record[key] for key in fields if key in record}
+        if 'accuracy' in record:
+            summary[record['split']]['token_accuracy'] = record.get('token_accuracy', record['accuracy'])
         if 'train_loss' in record:
             summary['train'] = {'loss': record['train_loss'],
                                 'perplexity': record.get('train_perplexity')}
     state = decoder.training_state
+    from .plotting import validation_extrema
     report = portable({
         'format': 'llm_by_scratch.run_metrics', 'format_version': 1,
         'run_id': run_id, 'status': status, 'code_revision': code_revision,
         'summary': summary,
+        'best_validation': validation_extrema(decoder.training_results, history),
+        'best_validation_scope': 'Scheduled training evaluations; final full-loader evaluation is separate',
         'progress': {key: state.get(key) for key in (
             'epoch', 'epoch_complete', 'updates', 'scored_tokens', 'examples_consumed')},
         'metadata': decoder.checkpoint_metadata,
@@ -189,6 +194,6 @@ def upload_run(api, repo_id, run_directory, run_id):
             raise FileNotFoundError(folder / filename)
     return api.upload_folder(
         repo_id=repo_id, repo_type='model', folder_path=str(folder), path_in_repo=run_id,
-        allow_patterns=['model.pth', 'metrics.json'],
+        allow_patterns=['model.pth', 'metrics.json', '*.png'],
         commit_message=f'Save training run {run_id} with evaluation metrics',
     )

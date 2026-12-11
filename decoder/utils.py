@@ -93,6 +93,7 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None):
         "position_counts": pos_counts,
         "scored_tokens": total_tokens,
         "accuracy": total_correct / total_tokens if total_tokens else float('nan'),
+        "token_accuracy": total_correct / total_tokens if total_tokens else float('nan'),
     }
 
 def generate_text_simple(model, idx, max_new_tokens, context_size, temperature=1.0, top_k=None, eos_id=None):

@@ -24,6 +24,8 @@ class UpdateMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(weight['update_to_weight_ratio'], .07, places=6)
         self.assertAlmostEqual(weight['weight_norm'], 2 * 2 ** .5, places=6)
         self.assertEqual(weight['optimizer'], 'AdamW')
+        self.assertAlmostEqual(weight['grad_norm_after_clipping'], 2 ** .5, places=6)
+        self.assertAlmostEqual(weight['grad_to_weight_ratio'], .5, places=6)
         self.assertEqual(metrics['parameters']['bias']['parameter_kind'], 'bias_or_norm')
         self.assertTrue(torch.isfinite(torch.tensor(metrics['parameters']['bias']['update_to_weight_ratio'])))
         self.assertAlmostEqual(metrics['update_norm'], (.14 ** 2 * 2 + .1 ** 2) ** .5, places=6)

@@ -1040,3 +1040,41 @@ silently advancing into another chunk. Different parent source ranges share the
 same group cache, but each retains its own cursor. For older artifacts without a
 `first_floor` snapshot, a checkpoint already at the LR floor can be used, with its
 actual saved update/token progress defining the comparison endpoint.
+
+
+### Evaluation metrics and detailed training figures
+
+Post-training validation/test output explicitly labels **token accuracy** and
+shows percentages. JSON/checkpoints retain the legacy `accuracy` key and add
+`token_accuracy` (both fractions of correct next-token predictions over unmasked
+targets). BPB remains a separate likelihood metric. `metrics.json` also records
+`best_validation`: minimum scheduled validation loss/perplexity and maximum
+scheduled token accuracy, with token/update locations. Final full-loader scores
+are kept separate from these scheduled-evaluation extrema.
+
+Both Molab notebooks now save and show:
+
+- `validation_metrics.png`: training/validation loss, validation perplexity and
+  token accuracy, marking the two minima and the maximum with values/locations.
+- `training_diagnostics.png`: the expanded nine-panel training profile: update
+  and validation loss; raw/post-clipping global gradient norms and threshold;
+  named AdamW/Muon LR curves with warmup/sustain/cooldown/floor bands; clipping
+  factors and frequency; actual update-to-weight ratios per matrix; global
+  weight/update norms; sampled per-parameter gradients and update magnitudes;
+  and throughput separated by norm-sampled versus unsampled updates.
+- `validation_loss_by_position.png`: mean positional validation loss and the
+  evaluation-by-position heatmap restored from the original notebook.
+
+Parameter gradients are measured **after clipping and before optimizer.step()**;
+actual updates include optimizer effects and weight decay. They are distinct
+from update/weight ratios. These samples use `update_norm_interval` (default 100,
+configurable for fresh runs; 0 disables sampling) to limit overhead. Older saved
+histories can show their existing update/weight diagnostics, but cannot recreate
+missing per-parameter gradient samples; the plot indicates missing data.
+
+Final model uploads include these PNGs alongside the checkpoint and metrics.
+Intermediate recovery checkpoints continue to save model/JSON only. Experiment
+branches show the same detailed figures individually below the comparison chart.
+The six-panel `plot_training_history(...)` API remains compatible; pass
+`detailed=True` for the expanded view. `save_training_figures(history, results,
+output_directory)` regenerates the PNGs from retained checkpoint/JSON history.

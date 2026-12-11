@@ -243,7 +243,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                     'train_loss': train_loss,
                     'train_perplexity': math.exp(train_loss),
                     'loss': val_loss, 'perplexity': val_perplexity,
-                    'accuracy': val_accuracy, 'bits_per_byte': val_bpb,
+                    'accuracy': val_accuracy, 'token_accuracy': val_accuracy, 'bits_per_byte': val_bpb,
                     'train_loss_by_pos': train_loss_by_pos.detach().cpu().clone(),
                     'loss_by_pos': val_loss_by_pos.detach().cpu().clone(),
                     'eval_batches': eval_iter,

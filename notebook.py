@@ -84,11 +84,12 @@ def _(code_repo):
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
+    from decoder.plotting import save_training_figures
     return (
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
-        evaluate_split, write_run_metrics, upload_run, load_cached_source, load_legacy_source, AutomaticCheckpointer, install_fa4,
+        evaluate_split, write_run_metrics, upload_run, load_cached_source, load_legacy_source, AutomaticCheckpointer, install_fa4, save_training_figures,
     )
 
 
@@ -177,6 +178,7 @@ def _(mo):
         "clip_multiplier": mo.ui.number(start=0.01, value=3.0, label="Clipping multiplier (fresh only)"),
         "clip_window": mo.ui.number(start=1, value=100, label="Clipping history window (fresh only)"),
         "clip_min_history": mo.ui.number(start=1, value=20, label="Clipping minimum history (fresh only)"),
+        "update_norm_interval": mo.ui.number(start=0, value=100, label="Parameter/gradient diagnostics every N updates; 0 disables (fresh only)"),
         "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates (fresh only)"),
         "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
         "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
@@ -268,7 +270,7 @@ def _(
                 "lr_decay", "min_lr_ratio", "drop_rate", "adaptive_clip", "clip_multiplier")
         }
         training_config.update({key: int(_settings[key]) for key in (
-            "accumulation_steps", "clip_window", "clip_min_history", "eval_freq", "eval_iter")})
+            "accumulation_steps", "clip_window", "clip_min_history", "eval_freq", "eval_iter", "update_norm_interval")})
         training_config.update(
             learning_rate=_settings["adamw_learning_rate"],
             optimizer_type="muon" if _settings["optimizer_mode"] == "Muon + AdamW" else "adamw",
@@ -496,26 +498,26 @@ def _(
 
 
 @app.cell
-def _(final_report, model, mo, train_results):
-    import matplotlib.pyplot as plt
-    _tokens = train_results[6]
-    _fig, _axes = plt.subplots(1, 3, figsize=(15, 4), constrained_layout=True)
-    _axes[0].plot(_tokens, train_results[0], label="Train loss")
-    _axes[0].plot(_tokens, train_results[2], label="Validation loss")
-    _axes[0].legend()
-    _axes[1].plot(_tokens, train_results[4])
-    _axes[1].set_title("Validation perplexity")
-    _axes[2].plot(_tokens, train_results[5])
-    _axes[2].set_title("Validation token accuracy")
-    for _axis in _axes:
-        _axis.set_xlabel("Cumulative scored tokens")
-    mo.output.append(_fig)
+def _(final_report, model, mo, run_directory, run_id, save_training_figures, train_results):
+    _parameters = sum(parameter.numel() for parameter in model.decoder_model.parameters())
+    _cfg = model.training_config
+    _title = (f"{run_id} — {_parameters / 1e6:.1f}M parameters, context {model.GPT_CONFIG['context_length']}"
+              f"\nAccumulation {_cfg['accumulation_steps']} | AdamW peak LR {_cfg['learning_rate']:g} | "
+              f"{('Muon peak LR ' + str(_cfg.get('muon_learning_rate') or _cfg['learning_rate'])) if _cfg['optimizer_type'] == 'muon' else 'AdamW only'}")
+    _figures = save_training_figures(model.training_history, train_results, run_directory, title=_title)
+    for _filename, _figure in _figures.items():
+        mo.output.append(mo.md(f"**{_filename}**"))
+        mo.output.append(_figure)
+    mo.output.append(mo.md("Parameter gradients are sampled **after clipping**; update/weight ratios "
+                          "measure actual optimizer updates. Best-value markers use scheduled validation evaluations; "
+                          "final full-loader metrics are listed separately. Older checkpoints may lack gradient samples."))
     mo.output.append(mo.ui.table([
         {key: value for key, value in record.items()
          if key not in ("loss_by_pos", "train_loss_by_pos", "position_counts")}
         for record in model.evaluation_history
     ]))
-    return
+    plot_artifacts = list(_figures)
+    return (plot_artifacts,)
 
 
 @app.cell
@@ -551,21 +553,24 @@ def _(
             _data[_source["text_column"]], tokenizer, bpb_rows=_bpb_rows)
         model.record_evaluation(_metrics, split=_split, metadata=_source)
         print(f"{_split}: loss={_metrics['loss']:.4f}, "
-              f"accuracy={_metrics['accuracy']:.2%}, perplexity={_metrics['perplexity']:.2f}, "
+              f"token_accuracy={_metrics['token_accuracy']:.2%}, perplexity={_metrics['perplexity']:.2f}, "
               f"bits/byte={_metrics['bits_per_byte']:.4f}")
     model.checkpoint_metadata["test"] = _spec
     model.save_checkpoint(checkpoint_path)
     final_report = write_run_metrics(model, metrics_path, run_id=run_id,
                                      status="evaluated", code_revision=code_revision)
     mo.vstack([
-        mo.md(f"**Final loss metrics** — results saved to `{metrics_path}`"),
-        mo.ui.table([{"split": split, **metrics} for split, metrics in final_report["summary"].items()]),
+        mo.md(f"**Final evaluation: loss and token accuracy** — results saved to `{metrics_path}`"),
+        mo.ui.table([{"split": split, **{key: value for key, value in metrics.items() if key not in ('accuracy', 'token_accuracy')},
+                      "token_accuracy_percent": (round(metrics['token_accuracy'] * 100, 4)
+                                                  if metrics.get('token_accuracy') is not None else None)}
+                     for split, metrics in final_report["summary"].items()]),
     ])
     return (final_report,)
 
 
 @app.cell
-def _(final_report, mo, run_directory, run_id, run_plan, hf_api, upload_run):
+def _(final_report, plot_artifacts, mo, run_directory, run_id, run_plan, hf_api, upload_run):
     # This cell can be retried on its own if the network upload fails.
     upload_commit = upload_run(hf_api, run_plan["upload_repo"], run_directory, run_id)
     mo.md(f"**Uploaded checkpoint and metrics:** "

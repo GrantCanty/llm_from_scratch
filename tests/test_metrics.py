@@ -25,6 +25,7 @@ class MetricsTests(unittest.TestCase):
             logits.flatten(0, 1), torch.tensor([0, 1, 2])
         ).item()
         self.assertAlmostEqual(result['accuracy'], 2 / 3)
+        self.assertAlmostEqual(result['token_accuracy'], 2 / 3)
         self.assertAlmostEqual(result['loss'], expected_loss, places=6)
         limited = calc_metrics_loader(batches, FixedModel(), 'cpu', num_batches=1)
         self.assertEqual(limited['accuracy'], 1.0)

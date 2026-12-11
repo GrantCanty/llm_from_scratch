@@ -271,7 +271,7 @@ def run_experiments(*, baseline_path, parents, variants, output_directory, run_i
 
     def numbers(metrics):
         result = {}
-        for key in ('loss', 'accuracy', 'perplexity', 'bits_per_byte'):
+        for key in ('loss', 'accuracy', 'token_accuracy', 'perplexity', 'bits_per_byte'):
             value = metrics.get(key)
             result[key] = value if value is not None and math.isfinite(value) else None
         return result
@@ -346,6 +346,12 @@ def run_experiments(*, baseline_path, parents, variants, output_directory, run_i
                     checkpoint = model.save_checkpoint(folder / 'model.pth')
                     write_run_metrics(model, folder / 'metrics.json', run_id=f'{run_id}/{case_id}',
                                       status='experiment_evaluated', code_revision=code_revision)
+                    from .plotting import save_training_figures
+                    import matplotlib.pyplot as plt
+                    figures = save_training_figures(model.training_history, model.training_results, folder,
+                                                    title=case_id)
+                    for figure in figures.values():
+                        plt.close(figure)
                     measured = numbers(metrics)
                     final_factor, final_phase = schedule_for(model.training_config).at(
                         updates=model.training_state['updates'], tokens=model.training_state['scored_tokens'])
@@ -357,7 +363,7 @@ def run_experiments(*, baseline_path, parents, variants, output_directory, run_i
                         checkpoint=str(checkpoint)))
                     persist()
                     print(f"{case_id}: loss={measured['loss']:.4f}, delta={report['cases'][-1]['loss_delta']:+.4f}, "
-                          f"bits/byte={measured['bits_per_byte']:.4f}")
+                          f"token_accuracy={measured['token_accuracy']:.2%}, bits/byte={measured['bits_per_byte']:.4f}")
                     case_complete = True
                     if api is not None:
                         uploads.append(executor.submit(upload_run, upload_api, repo_id, folder, f'{run_id}/{case_id}'))
