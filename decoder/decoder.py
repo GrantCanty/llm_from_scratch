@@ -77,7 +77,7 @@ class Decoder():
         Pass bpb_eval=(texts, tokenizer) to score fixed raw validation texts
         at each evaluation. on_evaluation(decoder, event) can save snapshots.
         checkpoint_lr_milestones adds evaluations/checkpoint events at first/last
-        peak LR and the first cooldown update; provide an on_evaluation callback.
+        peak LR, the first cooldown update and the first LR-floor update; provide a callback.
         A fresh call requires no retained optimizer (explicit cleanup/reset).
         On return/interruption, only gradients/temporaries are freed; optimizer,
         warmup/clipping progress, and history remain for save_checkpoint().

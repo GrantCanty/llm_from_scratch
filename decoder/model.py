@@ -280,7 +280,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 training_state['val_sampler_state'] = val_sampler.state_dict()
             previous_milestones = dict(training_state['lr_checkpoint_updates'])
             for reason in reasons:
-                if reason in ('first_peak', 'last_peak', 'first_cooldown'):
+                if reason in ('first_peak', 'last_peak', 'first_cooldown', 'first_floor'):
                     training_state['lr_checkpoint_updates'][reason] = update
         if on_evaluation is not None:
             current_factor, current_phase = schedule.at(updates=update, tokens=tokens_seen)
@@ -326,6 +326,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 scored_tokens = sum(count for _, count in microbatches)
                 next_factor, next_phase = schedule.at(updates=global_step + 2,
                                                       tokens=tokens_seen + scored_tokens)
+                entering_floor = (next_phase == 'minimum' and
+                    (global_step < 0 or schedule.at(updates=global_step + 1, tokens=tokens_seen)[1] != 'minimum'))
                 entering_cooldown = (next_phase in ('decay', 'minimum') and
                     (global_step < 0 or schedule.at(updates=global_step + 1, tokens=tokens_seen)[1]
                      not in ('decay', 'minimum')))
@@ -423,9 +425,13 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 first_cooldown = (on_evaluation is not None and checkpoint_lr_milestones
                                   and entering_cooldown
                                   and 'first_cooldown' not in training_state['lr_checkpoint_updates'])
-                reasons = (('first_peak',) if first_peak else ()) + (('first_cooldown',) if first_cooldown else ())
+                first_floor = (on_evaluation is not None and checkpoint_lr_milestones and entering_floor
+                               and 'first_floor' not in training_state['lr_checkpoint_updates'])
+                reasons = (('first_peak',) if first_peak else ()) + (('first_cooldown',) if first_cooldown else ()) + (('first_floor',) if first_floor else ())
                 if global_step % eval_freq == 0 or reasons:
-                    run_evaluation(reasons)
+                    run_evaluation(reasons[:1])
+                    for reason in reasons[1:]:
+                        run_evaluation((reason,))
 
                 if stop_update is not None and global_step + 1 >= stop_update:
                     if training_state is not None:

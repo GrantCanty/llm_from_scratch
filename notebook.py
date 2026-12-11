@@ -78,8 +78,9 @@ def _(code_repo):
     from decoder.training_session import (
         continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run,
     )
-    from decoder.source_cache import load_cached_source
+    from decoder.source_cache import load_cached_source, load_legacy_source
     from decoder.automatic_checkpoints import AutomaticCheckpointer
+    from decoder.molab_runtime import install_fa4
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
@@ -87,7 +88,7 @@ def _(code_repo):
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
-        evaluate_split, write_run_metrics, upload_run, load_cached_source, AutomaticCheckpointer,
+        evaluate_split, write_run_metrics, upload_run, load_cached_source, load_legacy_source, AutomaticCheckpointer, install_fa4,
     )
 
 
@@ -103,8 +104,8 @@ def _(mo):
 
     Source rows give an approximate token budget. The prepared-data summary
     below shows the actual scored tokens. Cached preparation is reused when
-    available. Source Parquet shards are shared across models and row ranges;
-    larger requests download only additional needed shards. Accept the setup to automatically prepare data, train, evaluate,
+    available. Source Parquet row groups are shared across models and row ranges;
+    overlapping requests download only missing needed groups. Accept the setup to automatically prepare data, train, evaluate,
     save metrics and upload the run.
     """)
     return
@@ -181,7 +182,7 @@ def _(mo):
         "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         "checkpoint_every_evals": mo.ui.number(start=0, value=100, label="Recovery checkpoint every N evaluations; 0 disables"),
         "checkpoint_keep": mo.ui.number(start=1, value=3, label="Local recovery checkpoints to keep (milestones kept separately)"),
-        "checkpoint_lr_milestones": mo.ui.checkbox(value=True, label="Checkpoint first/last peak LR and first cooldown update"),
+        "checkpoint_lr_milestones": mo.ui.checkbox(value=True, label="Checkpoint peak LR boundaries, cooldown start and LR floor"),
         "checkpoint_upload": mo.ui.checkbox(value=True, label="Upload automatic checkpoints to Hugging Face during training"),
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
@@ -333,7 +334,7 @@ def _(ByteTokenizer, PACKING_SCHEMA_VERSION, run_plan, tiktoken, version):
 
 
 @app.cell
-def _(Path, datasets, load_cached_source, recipe, run_plan, source_text_rows):
+def _(Path, datasets, load_cached_source, load_legacy_source, recipe, run_plan, source_text_rows):
     cache_root = Path(run_plan["cache_dir"]).expanduser()
     cache_root.mkdir(parents=True, exist_ok=True)
 
@@ -341,14 +342,8 @@ def _(Path, datasets, load_cached_source, recipe, run_plan, source_text_rows):
         if cached:
             return load_cached_source(spec, cache_root=cache_root, start_row=start_row,
                                       row_count=row_count, text_column=text_column)
-        # Preserve exact legacy generator fingerprints for older checkpoints.
-        return datasets.Dataset.from_generator(
-            source_text_rows,
-            features=datasets.Features({text_column: datasets.Value("large_string")}),
-            cache_dir=str(cache_root / "source"),
-            gen_kwargs={**{key: spec[key] for key in ("repo", "config", "split", "revision")},
-                        "start_row": start_row, "row_count": row_count, "text_column": text_column},
-        )
+        return load_legacy_source(spec, cache_root=cache_root, start_row=start_row,
+                                  row_count=row_count, text_column=text_column)
 
     train_data = load_source(recipe["dataset"], **recipe["source_range"],
                              text_column=recipe["preprocessing"]["text_column"],
@@ -425,170 +420,8 @@ def _(cache_root, mo, np, tokenized_train, train_loader):
 
 
 @app.cell
-def _(Path, importlib, run_plan, subprocess, sys):
-    repo = Path("/tmp/flash-attn-4-sm120")
-    libs = Path("/tmp/py-libs")
-    cache = Path("/tmp/pip-cache")
-
-    libs.mkdir(exist_ok=True)
-    cache.mkdir(exist_ok=True)
-
-    # Install FA4 dependencies for every prepared session; pip reuses its cache.
-    subprocess.run(
-        [
-            sys.executable, "-m", "pip", "install",
-            "--cache-dir", str(cache), "--target", str(libs),
-            "kernels", "nvidia-cutlass-dsl", "einops", "apache-tvm-ffi",
-        ],
-        check=True,
-    )
-
-    # 2. Restore the source if /tmp was cleared.
-    if not repo.exists():
-        subprocess.run(
-            [
-                "git", "clone",
-                "https://huggingface.co/SecondNatureComputing/flash-attn-4-sm120",
-                str(repo),
-            ],
-            check=True,
-        )
-
-    # 3. Apply all source patches BEFORE importing FA4.
-    build = repo / "build/torch-cuda"
-
-    def patch_file(path, replacements):
-        source = path.read_text()
-        updated = source
-
-        for old, new in replacements:
-            if old in updated:
-                updated = updated.replace(old, new)
-            elif new not in updated:
-                raise RuntimeError(
-                    f"Unexpected source in {path.name}: {old!r}"
-                )
-
-        if updated != source:
-            backup = path.with_suffix(".py.bak")
-            if not backup.exists():
-                backup.write_text(source)
-            path.write_text(updated)
-
-
-    # A. Existing CUTLASS atomic API compatibility fix.
-    patch_file(
-        build / "utils.py",
-        [
-            (
-                "res=T.f32(), op=nvvm.AtomicOpKind.FADD",
-                "op=nvvm.AtomicOpKind.FADD",
-            ),
-        ],
-    )
-
-
-    # B. Explicit int32 seed types at forward/backward entry points.
-    for filename in ["flash_fwd.py", "flash_bwd.py"]:
-        patch_file(
-            build / filename,
-            [
-                (
-                    "dropout_seed_lo: Optional[int] = None",
-                    "dropout_seed_lo: Optional[Int32] = None",
-                ),
-                (
-                    "dropout_seed_hi: Optional[int] = None",
-                    "dropout_seed_hi: Optional[Int32] = None",
-                ),
-            ],
-        )
-
-
-    # C. Signed seed-word conversion and safe automatic seed generation.
-    interface_path = build / "interface.py"
-    source = interface_path.read_text()
-
-    helper = (
-        "\ndef _seed_word_i32(value):\n"
-        "    # Preserve the 32-bit pattern using a signed int32 representation.\n"
-        "    return (int(value) + 2**31) % 2**32 - 2**31\n"
-    )
-
-    if "def _seed_word_i32(" not in source:
-        backup = interface_path.with_suffix(".py.bak")
-        if not backup.exists():
-            backup.write_text(source)
-        interface_path.write_text(source + "\n" + helper)
-
-    patch_file(
-        interface_path,
-        [
-            (
-                "int(dropout_seed & 0xFFFFFFFF)",
-                "_seed_word_i32(dropout_seed & 0xFFFFFFFF)",
-            ),
-            (
-                "int((dropout_seed >> 32) & 0xFFFFFFFF)",
-                "_seed_word_i32((dropout_seed >> 32) & 0xFFFFFFFF)",
-            ),
-            (
-                "torch.randint(0, 2**63, (1,), dtype=torch.int64)",
-                "torch.randint(0, 2**63 - 1, (1,), dtype=torch.int64)",
-            ),
-        ],
-    )
-
-    source = interface_path.read_text()
-
-    # Only modify compile-time argument lists.
-    # Leave runtime argument lists unchanged.
-    markers = [
-        "compile_args = [",
-        "_flash_attn_bwd.compile_cache[compile_key] = cute.compile(",
-    ]
-
-    expressions = [
-        "_seed_word_i32(dropout_seed & 0xFFFFFFFF)",
-        "_seed_word_i32((dropout_seed >> 32) & 0xFFFFFFFF)",
-    ]
-
-    for marker in markers:
-        if source.count(marker) != 1:
-            raise RuntimeError(f"Unexpected FA4 source layout: {marker}")
-
-        start = source.index(marker)
-        end = source.index("current_stream,", start)
-        section = source[start:end]
-
-        for expression in expressions:
-            replacement = f"Int32({expression})"
-
-            # Safe to rerun.
-            if replacement in section:
-                continue
-
-            if section.count(expression) != 1:
-                raise RuntimeError(
-                    f"Expected one compile-time occurrence: {expression}"
-                )
-
-            section = section.replace(expression, replacement)
-
-        source = source[:start] + section + source[end:]
-
-    interface_path.write_text(source)
-    print("FA4 compile-time seed arguments patched")
-
-    # print("FA4 source patches applied")
-
-    # 4. Make dependencies and patched FA4 importable.
-    sys.path.insert(0, str(libs))
-    sys.path.insert(0, str(repo / "build"))
-    importlib.invalidate_caches()
-
-    fa4 = importlib.import_module("torch-cuda")
-    print("Loaded:", fa4.__file__)
+def _(install_fa4, run_plan):
+    fa4 = install_fa4()
     return (fa4,)
 
 

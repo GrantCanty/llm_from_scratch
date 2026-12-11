@@ -1,7 +1,7 @@
-"""Shared, revision-pinned Parquet source cache independent of model progress.
+"""Shared, revision-pinned Parquet row-group cache independent of model progress.
 
-Only source shards needed to satisfy a row range are downloaded. Later ranges,
-filters, tokenizers and models reuse the complete local shards. Range snapshots
+Only row groups intersecting the requested unfiltered range are downloaded. Later ranges,
+filters, tokenizers and models reuse the local row groups. Range snapshots
 are disk-backed Arrow datasets; extending a source never changes older ranges.
 """
 import hashlib
@@ -65,23 +65,75 @@ def _source_manifest(source, directory, token):
     return manifest
 
 
-def _local_shard(source, filename, hub_cache, token):
+def _cached_full_shard(source, filename, hub_cache, token):
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import LocalEntryNotFoundError
-
-    args = dict(repo_id=source['repo'], repo_type='dataset', filename=filename,
-                revision=source['revision'], cache_dir=str(hub_cache), token=token)
     try:
-        # Avoid even a remote HEAD request for a previously downloaded shard.
-        return hf_hub_download(**args, local_files_only=True)
+        return hf_hub_download(repo_id=source['repo'], repo_type='dataset', filename=filename,
+                               revision=source['revision'], cache_dir=str(hub_cache),
+                               token=token, local_files_only=True)
     except LocalEntryNotFoundError:
-        print(f"Downloading source shard: {source['repo']}/{filename}")
-        return hf_hub_download(**args)
+        return None
+
+
+def _remote_file(source, filename, token):
+    from huggingface_hub import HfFileSystem
+    path = f"datasets/{source['repo']}@{source['revision']}/{filename}"
+    # No read-ahead: fetch only the footer/column byte ranges Arrow requests.
+    return HfFileSystem(token=token).open(path, 'rb', block_size=64 * 1024, cache_type='none')
+
+
+def _parquet_metadata(source, entry, directory, hub_cache, token):
+    import pyarrow.parquet as pq
+    folder = directory / 'row-groups' / _digest(entry['filename'])
+    folder.mkdir(parents=True, exist_ok=True)
+    footer = folder / 'metadata.parquet'
+    if footer.exists():
+        return pq.read_metadata(footer)
+    local = _cached_full_shard(source, entry['filename'], hub_cache, token)
+    if local:
+        metadata = pq.read_metadata(local)
+    else:
+        with _remote_file(source, entry['filename'], token) as file:
+            metadata = pq.ParquetFile(file, pre_buffer=False).metadata
+    temporary = footer.with_suffix('.tmp')
+    try:
+        metadata.write_metadata_file(temporary)
+        os.replace(temporary, footer)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return metadata
+
+
+def _read_remote_row_group(source, filename, group, metadata, token):
+    import pyarrow.parquet as pq
+    with _remote_file(source, filename, token) as file:
+        return pq.ParquetFile(file, metadata=metadata, pre_buffer=False).read_row_group(group)
+
+
+def _local_row_group(source, entry, group, metadata, directory, hub_cache, token):
+    import pyarrow.parquet as pq
+    folder = directory / 'row-groups' / _digest(entry['filename'])
+    path = folder / f'{group:06d}.parquet'
+    if path.exists():
+        return path
+    local = _cached_full_shard(source, entry['filename'], hub_cache, token)
+    if local:
+        table = pq.ParquetFile(local).read_row_group(group)
+    else:
+        print(f"Downloading row group {group}: {source['repo']}/{entry['filename']}")
+        table = _read_remote_row_group(source, entry['filename'], group, metadata, token)
+    temporary = path.with_suffix('.tmp')
+    try:
+        pq.write_table(table, temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
 
 
 def _iter_local_range(source, directory, hub_cache, start_row, row_count, text_column, filters):
     import pyarrow.parquet as pq
-
     directory = Path(directory)
     token = os.getenv('HF_TOKEN_1') or os.getenv('HF_TOKEN')
     manifest = json.loads((directory / 'manifest.json').read_text())
@@ -93,32 +145,38 @@ def _iter_local_range(source, directory, hub_cache, start_row, row_count, text_c
         if not filters and entry['rows'] is not None and remaining_skip >= entry['rows']:
             remaining_skip -= entry['rows']
             continue
-        shard = _local_shard(source, entry['filename'], hub_cache, token)
-        parquet = pq.ParquetFile(shard)
+        metadata = _parquet_metadata(source, entry, directory, hub_cache, token)
         if entry['rows'] is None:
-            entry['rows'] = parquet.metadata.num_rows
+            entry['rows'] = metadata.num_rows
             _write_json(directory / 'manifest.json', manifest)
         if not filters and remaining_skip >= entry['rows']:
             remaining_skip -= entry['rows']
             continue
-        missing = set(columns) - set(parquet.schema_arrow.names)
-        if missing:
-            raise ValueError(f'Source shard lacks required columns: {sorted(missing)}')
-        for batch in parquet.iter_batches(columns=columns, batch_size=8192):
-            for row in batch.to_pylist():
-                if any(row[key] != value for key, value in filters.items()):
-                    continue
-                if remaining_skip:
-                    remaining_skip -= 1
-                    continue
-                yield {text_column: row[text_column]}
-                remaining_take -= 1
-                if remaining_take == 0:
-                    return
+        for group in range(metadata.num_row_groups):
+            count = metadata.row_group(group).num_rows
+            if not filters and remaining_skip >= count:
+                remaining_skip -= count
+                continue
+            path = _local_row_group(source, entry, group, metadata, directory, hub_cache, token)
+            parquet = pq.ParquetFile(path)
+            missing = set(columns) - set(parquet.schema_arrow.names)
+            if missing:
+                raise ValueError(f'Source row group lacks required columns: {sorted(missing)}')
+            for batch in parquet.iter_batches(columns=columns, batch_size=8192):
+                for row in batch.to_pylist():
+                    if any(row[key] != value for key, value in filters.items()):
+                        continue
+                    if remaining_skip:
+                        remaining_skip -= 1
+                        continue
+                    yield {text_column: row[text_column]}
+                    remaining_take -= 1
+                    if remaining_take == 0:
+                        return
 
 
 def load_cached_source(spec, *, cache_root, start_row=0, row_count, text_column='text', filters=None):
-    """Return a local row range, downloading only missing whole source shards.
+    """Return a local row range, downloading only missing Parquet row groups.
 
     Offsets/counts apply AFTER exact-match filters, in the builder's source order.
     Raw shard storage is shared across ranges, columns and filters. Checkpoints
@@ -188,5 +246,32 @@ def load_cached_source(spec, *, cache_root, start_row=0, row_count, text_column=
                     shutil.rmtree(temporary)
         if requested_identity != identity:
             _write_json(directory / 'ranges' / f'{requested_identity}.json', {'range': identity})
-        print(f'Cached source range: {len(data):,} rows selected from local shards')
+        print(f'Cached source range: {len(data):,} rows selected from local row groups')
         return datasets.load_from_disk(str(snapshot))
+
+
+def load_legacy_source(spec, *, cache_root, start_row, row_count, text_column):
+    """Rebuild the original generator cache identity using locally cached row groups.
+
+    Keep the original generator recipe/version for legacy resume checks, while
+    supplying identical pinned rows from the new transport. No loader fingerprint
+    check is disabled; the resulting packed dataset must still match its checkpoint.
+    """
+    import datasets
+    from datasets.io.generator import GeneratorDatasetInputStream
+    from .training_session import source_text_rows
+
+    stream = GeneratorDatasetInputStream(
+        source_text_rows, features=datasets.Features({text_column: datasets.Value('large_string')}),
+        cache_dir=str(Path(cache_root) / 'source'),
+        gen_kwargs={**{key: spec[key] for key in ('repo', 'config', 'split', 'revision')},
+                    'start_row': start_row, 'row_count': row_count, 'text_column': text_column},
+    )
+    # GeneratorDatasetInputStream has already computed the legacy config identity.
+    # Replace only the reader, before materialization, without global monkeypatches.
+    def cached_rows(**kwargs):
+        data = load_cached_source(spec, cache_root=cache_root, start_row=kwargs['start_row'],
+                                  row_count=kwargs['row_count'], text_column=kwargs['text_column'])
+        yield from data
+    stream.builder.config.generator = cached_rows
+    return stream.read()

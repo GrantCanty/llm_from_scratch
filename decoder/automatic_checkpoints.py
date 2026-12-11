@@ -96,7 +96,7 @@ class AutomaticCheckpointer:
         self._collect_uploads(decoder)
         periodic = (self.every_evals > 0 and event['evaluation'] % self.every_evals == 0
                     and state.get('last_recovery_evaluation') != event['evaluation'])
-        milestones = [reason for reason in event['reasons'] if reason in ('first_peak', 'last_peak', 'first_cooldown')]
+        milestones = [reason for reason in event['reasons'] if reason in ('first_peak', 'last_peak', 'first_cooldown', 'first_floor')]
         if not milestones and not periodic:
             return
         before = deepcopy(state)

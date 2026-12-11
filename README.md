@@ -864,32 +864,29 @@ models always use FA4.
    `metrics.json`. The token needs write access to that existing repository.
    If upload fails, rerun only the upload cell; local artifacts remain available.
 
-Keep `/marimo/.training-cache` on persistent storage. New runs share a cache of
-whole Parquet source shards, keyed by repository/configuration/split and immutable
-revision. The dataset builder's original shard order is retained. A request for
-150k rows downloads only the shards needed to supply them. A later request for
-300k rows reuses those files and downloads additional shards only if needed.
-Different offsets, language filters, tokenizers and packing settings reuse the
-same raw shard downloads. Training, validation and English-filtered test data all
-use this cache. Source rows are read locally in batches; only selected text is
-materialized as disk-backed Arrow ranges. Larger requests may download extra
-rows because the cache stores complete source shards.
+Keep `/marimo/.training-cache` on persistent storage. The shared cache reads
+Parquet footers to locate rows and downloads only missing compressed row groups.
+An initial unfiltered request for rows 35k–65k does not download the earlier
+0–35k document groups just to count them. A later request for rows 20k–40k reuses
+the overlap and fetches only missing intersecting groups. Compression boundaries
+can include some extra rows; these are not exact individual-row network reads.
+Small metadata requests can still be needed for preceding shards. The dataset
+builder's original file/group order and pinned revision are preserved.
 
-Exact row ranges and packed datasets are cached too. Existing cached ranges
-can load without network requests; overlapping ranges use cached shard files
-without remote HEAD requests. Each model retains its own source offset and
-committed sampler cursor: downloading or preparing data never marks it trained.
-Pinned revisions keep data identity stable across runs. Cache growth does not
-change previous range fingerprints. An interrupted download can be retried
-without discarding earlier completed ranges or shards. Local shard storage can
-outlive a Molab session only if its filesystem/persistent volume retains it.
+Training, validation and English-filtered test data share these group files.
+Offsets for filtered sources apply after filtering; identifying matching offsets
+may require scanning earlier groups. Different tokenizers and packing settings
+reuse the same downloaded text. Existing whole-shard downloads are also reused.
+Exact Arrow row-range snapshots and packed datasets remain cached, with stable
+fingerprints when the shared cache grows. Downloads/preparation never advance a
+model's committed training cursor. Keep this directory on a persistent volume
+if it needs to survive a Molab session.
 
-Checkpoints created before shared caching retain the old training/validation
-preparation path to preserve their original fingerprints; their existing exact
-range caches still work. After a completed legacy epoch, new training ranges
-use shared shards, while validation retains its original layout for compatibility.
-Test evaluation uses shared shards for all runs. Training resume still validates
-dataset fingerprints and loader configuration; it never bypasses a mismatch.
+Legacy checkpoints keep their original generator cache identity. When a missing
+legacy range must be rebuilt, an equivalent reader now supplies rows from the
+shared local group cache; it does not remote-stream an unused document prefix.
+Fingerprint checks still apply to the reconstructed packed dataset. This uses
+the datasets generator builder and requires the original datasets version.
 
 Legacy checkpoints can supply missing provenance through the JSON input using
 actual original values (including validation source revision and row count).
@@ -948,6 +945,8 @@ The notebook saves full model/optimizer/cursor state and `metrics.json` at:
   applies cooldown. Its checkpoint excludes the fetched-but-untrained next group.
 - **First cooldown:** the first completed update in the decay phase (or the floor
   if a large token group jumps directly past the decay horizon).
+- **First LR floor:** the first completed update at minimum LR, after cooldown
+  has finished. Its folder begins `first_floor`; this is the experiment baseline.
 - **Recovery:** every N training evaluations, configurable in the setup. The
   default is 100; use 50 for more frequent recovery or 200 for less save/upload
   overhead. With evaluation every 5 updates, these are roughly 250/500/1,000
@@ -967,7 +966,7 @@ The setup enables milestone saves and intermediate Hub uploads by default.
 Each snapshot lives under `<UTC-run-id>/checkpoints/<kind>_eval_..._update_.../`
 and contains `model.pth` plus `metrics.json`. The existing checkpoint picker finds
 these nested model files. Three newest recovery snapshots are kept locally by
-default; the three milestone snapshots are separate. Older uploaded snapshots
+default; the four milestone snapshots are separate. Older uploaded snapshots
 remain on the Hub. Intermediate uploads run in a single background worker:
 training resumes after the synchronous local save, without waiting for the Hub.
 Only the main training thread updates checkpoint bookkeeping. Pending/in-flight
@@ -999,3 +998,45 @@ finally:
 
 Optional `api=HfApi(...)` and `repo_id="owner/model"` enable intermediate Hub
 uploads for library callers. Atomic checkpoint replacement is unchanged.
+
+
+### Checkpoint comparison experiments in Molab
+
+Upload/open `experiments_notebook.py` for experiments; `notebook.py` remains the
+main training notebook. Both use `decoder/molab_runtime.py` for the same FA4
+installation/SM120 patches and the same cache outside the refreshed Git checkout.
+The experiment notebook also loads `/marimo/.env` explicitly.
+
+1. Select the model repository/revision, one LR-floor baseline (prefer its
+   `first_floor` snapshot), and one or more earlier parent checkpoints (usually
+   `last_peak`). Full checkpoints and source/packing metadata are required.
+2. Enter named variants as JSON, e.g. a control with no overrides and
+   `{"name":"lower_floor","overrides":{"min_lr_ratio":0.1}}`. AdamW/Muon peak
+   rates, sustain duration and cumulative cooldown endpoints can be changed.
+   Tokenizer, source order, accumulation and optimizer moments stay unchanged
+   within a branch. Ordinary `resume()` validation remains strict: the experiment
+   writes a separate fork checkpoint with an explicit modified schedule/lineage.
+3. Accept the setup. Every selected parent runs every variant, sequentially on
+   the GPU. By default the endpoint is the baseline's saved global update and
+   token progress must also match. An explicit additional-update budget and
+   strict-token toggle allow deliberately different training histories. LR phase
+   at the endpoint is included; a longer candidate cooldown may not reach its
+   own floor within a baseline-matched budget.
+4. Evaluate the baseline and all candidates on the same fixed prefix of the
+   baseline's held-out validation source. The UI shows loss, accuracy, perplexity,
+   BPB, loss difference, token progress and comparison plots. Loss/accuracy are
+   tokenizer-specific; BPB supports comparing different tokenizers on that text.
+5. Save each branch's `model.pth`/`metrics.json` and root `comparison.json` under
+   a timestamped experiment folder; uploads are enabled by default. Intermediate
+   snapshots keep the same background upload/recovery behavior. Final branch
+   uploads also overlap later branches; Hub commits are serialized. Parent and
+   baseline artifacts are never overwritten. Partial comparisons survive failure.
+
+Parents must be in-progress checkpoints. Experiments restore the parent's saved
+packed dataset/cursor; they do not train on a guessed contiguous raw-document
+suffix. If the remaining chunk cannot supply the requested budget, the run stops
+with a clear error and saves safe progress instead of repeating an epoch or
+silently advancing into another chunk. Different parent source ranges share the
+same group cache, but each retains its own cursor. For older artifacts without a
+`first_floor` snapshot, a checkpoint already at the LR floor can be used, with its
+actual saved update/token progress defining the comparison endpoint.

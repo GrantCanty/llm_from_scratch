@@ -55,12 +55,21 @@ class SourceCacheTests(unittest.TestCase):
         self.builder_patch = patch('datasets.load_dataset_builder', return_value=self.builder)
         self.build = self.builder_patch.start()
         self.addCleanup(self.builder_patch.stop)
-        fs_patch = patch('huggingface_hub.HfFileSystem', return_value=SimpleNamespace(resolve_path=resolve))
+        fs_patch = patch('huggingface_hub.HfFileSystem', return_value=SimpleNamespace(resolve_path=resolve, open=lambda path, *args, **kwargs: (self.remote / path.rsplit('/', 1)[-1]).open('rb')))
         fs_patch.start()
         self.addCleanup(fs_patch.stop)
         download_patch = patch('huggingface_hub.hf_hub_download', side_effect=download)
         self.download = download_patch.start()
         self.addCleanup(download_patch.stop)
+
+        def read_group(source, filename, group, metadata, token):
+            if filename == self.fail_on:
+                raise ConnectionError('Simulated download failure')
+            self.downloads.append((source['repo'], source['revision'], filename))
+            return pq.ParquetFile(self.remote / filename).read_row_group(group)
+        group_patch = patch('decoder.source_cache._read_remote_row_group', side_effect=read_group)
+        self.read_group = group_patch.start()
+        self.addCleanup(group_patch.stop)
 
     def load(self, count, start=0, **kwargs):
         return load_cached_source(self.spec, cache_root=self.cache, start_row=start,
@@ -105,7 +114,7 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(partial.cache_files, exact.cache_files)
         self.assertEqual(len(self.load(2, start=20)), 0)
         self.assertEqual(len(self.load(0)), 0)
-        self.assertEqual(len(self.downloads), 2)
+        self.assertEqual(len(self.downloads), 1)
 
     def test_failed_extension_keeps_prior_range_and_reuses_successful_downloads(self):
         first = self.load(2)
@@ -176,7 +185,7 @@ class SourceCacheTests(unittest.TestCase):
 
         def prepare():
             cache, train, val = notebook_cell('source_text_rows')(
-                Path, datasets, load_cached_source, recipe, plan, source_text_rows)
+                Path, datasets, load_cached_source, None, recipe, plan, source_text_rows)
             collator, train_packed, val_packed = notebook_cell('pack_dataset')(
                 CausalLMCollator, cache, pack_dataset, recipe, tokenizer, train, val)
             return notebook_cell('ResumableBatchSampler')(
@@ -196,3 +205,18 @@ class SourceCacheTests(unittest.TestCase):
         restored.resume(path, *prepare())
         self.assertTrue(restored.training_state['epoch_complete'])
         self.assertEqual(len(self.downloads), 2)
+
+    def test_nonzero_initial_range_never_downloads_earlier_row_groups(self):
+        pq.write_table(pa.table({'text': [str(i) for i in range(10)]}),
+                       self.remote / 'z.parquet', row_group_size=2)
+        self.assertEqual(list(self.load(4, start=4)['text']), ['4', '5', '6', '7'])
+        self.assertEqual([call.args[2] for call in self.read_group.call_args_list], [2, 3])
+        self.assertEqual(list(self.load(4, start=2)['text']), ['2', '3', '4', '5'])
+        self.assertEqual([call.args[2] for call in self.read_group.call_args_list], [2, 3, 1])
+        self.assertFalse(any(call.args[2] == 0 for call in self.read_group.call_args_list))
+
+    def test_existing_whole_shard_downloads_are_read_locally(self):
+        self.download(repo_id=self.spec['repo'], repo_type='dataset', filename='z.parquet',
+                      revision=self.spec['revision'], cache_dir=str(self.cache/'hub'))
+        self.assertEqual(list(self.load(1, start=2)['text']), ['2'])
+        self.read_group.assert_not_called()
