@@ -44,7 +44,8 @@ def continuation_plan(checkpoint, next_rows, recipe_override=None):
             raise ValueError(f'Invalid source_range.{key}')
     if recipe['packing']['context_length'] != checkpoint['model_config']['context_length']:
         raise ValueError('Packing context length differs from the saved model')
-    new_data = bool(state['epoch_complete'])
+    from .checkpoint import epoch_is_complete
+    new_data = epoch_is_complete(state)
     if new_data:
         if isinstance(next_rows, bool) or not isinstance(next_rows, int) or next_rows <= 0:
             raise ValueError('New source row count must be positive')
@@ -197,3 +198,59 @@ def upload_run(api, repo_id, run_directory, run_id):
         allow_patterns=['model.pth', 'metrics.json', '*.png'],
         commit_message=f'Save training run {run_id} with evaluation metrics',
     )
+
+
+def continuation_checkpoint(source, destination, *, sustain_tokens=0, cooldown_tokens=0,
+                            min_lr_ratio=.1, parent_reference=None):
+    """Explicit new LR segment from the saved CURRENT rates, retaining all other state.
+
+    Token progress remains cumulative. The new schedule uses that global offset
+    to hold the current rate for sustain_tokens, then decay for cooldown_tokens.
+    A zero cooldown holds current LR until the chosen budget/source range ends.
+    """
+    from pathlib import Path
+    import math
+    import torch
+    from .checkpoint import atomic_save
+    from .schedules import LearningRateSchedule
+    if Path(source).resolve() == Path(destination).resolve():
+        raise ValueError('Continuation schedule must not overwrite the source checkpoint')
+    for key, value in (('sustain_tokens', sustain_tokens), ('cooldown_tokens', cooldown_tokens)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f'{key} must be a nonnegative integer')
+    payload = torch.load(source, map_location='cpu', weights_only=True)
+    if payload.get('format') != 'llm_by_scratch.training_checkpoint' or payload.get('format_version') != 1:
+        raise ValueError('A continuation schedule requires a full training checkpoint')
+    state, config = payload['training_state'], payload['training_config']
+    if not state.get('checkpoint_safe'):
+        raise ValueError('Cannot continue an incomplete optimizer update')
+    start_tokens = state['scored_tokens']
+    optimizer = payload['optimizer_state_dict']
+    groups = (optimizer['param_groups'] if 'param_groups' in optimizer else
+              [group for name in ('AdamW', 'Muon') for group in optimizer[name]['param_groups']])
+    current_lrs = [float(group['lr']) for group in groups]
+    if any(not math.isfinite(rate) or rate <= 0 for rate in current_lrs):
+        raise ValueError('A new phase needs positive current LRs; use experiments to explicitly restart a zero LR')
+    before_schedule = deepcopy(state.get('lr_schedule', {}))
+    schedule = LearningRateSchedule(
+        lr_decay='cosine' if cooldown_tokens else 'constant',
+        lr_sustain_tokens=start_tokens+sustain_tokens if cooldown_tokens else 0,
+        decay_tokens=start_tokens+sustain_tokens+cooldown_tokens if cooldown_tokens else 0,
+        min_lr_ratio=min_lr_ratio,
+    )
+    config.update(schedule.state_dict())
+    for group, rate in zip(groups, current_lrs):
+        if group.get('optimizer_name') == 'Muon':
+            config['muon_learning_rate'] = rate
+        else:
+            config['learning_rate'] = rate
+    state['lr_schedule'] = schedule.state_dict()
+    state['warmup'].update(steps=0, tokens=0, peak_lrs=current_lrs)
+    state['lr_checkpoint_updates'] = {}
+    state['automatic_checkpointing'] = {}
+    payload.setdefault('metadata', {}).setdefault('continuation_schedules', []).append(dict(
+        parent=parent_reference, start_update=state['updates'], start_scored_tokens=start_tokens,
+        current_learning_rates=current_lrs, sustain_tokens=sustain_tokens,
+        cooldown_tokens=cooldown_tokens, min_lr_ratio=min_lr_ratio, previous_schedule=before_schedule))
+    atomic_save(payload, destination)
+    return destination

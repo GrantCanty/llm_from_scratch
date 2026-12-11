@@ -893,8 +893,9 @@ actual original values (including validation source revision and row count).
 Unknown source offsets cannot be inferred. Weights-only files and unsupported
 samplers cannot resume through this notebook. Tokenizer/library and packing
 schema mismatches produce errors rather than silently changing the recipe.
-Continuation preserves the saved LR schedule, including its floor after the
-original decay horizon; fresh-run tuning controls do not override it.
+Continuation defaults to preserving the saved LR schedule, including its floor
+after the original decay horizon. Fresh-run tuning controls do not override it;
+the continuation panel can explicitly choose a new phase from the current LR.
 
 Fresh-run settings also expose separate AdamW/Muon peak learning rates and
 weight decay, dropout, token-based warmup, a cosine sustain phase, cooldown duration,
@@ -1078,3 +1079,45 @@ branches show the same detailed figures individually below the comparison chart.
 The six-panel `plot_training_history(...)` API remains compatible; pass
 `detailed=True` for the expanded view. `save_training_figures(history, results,
 output_directory)` regenerates the PNGs from retained checkpoint/JSON history.
+
+
+### Checkpoint-driven continuation setup
+
+Selecting **Continue training** loads the checkpoint before showing the setup.
+Tokenizer, architecture, source range, packed cursor, batch size, accumulation,
+optimizer/current rates, and clipping configuration/history are shown read-only.
+Fresh-model controls are not displayed. Recovery interval/retention/upload policy
+is prefilled from saved metadata when available.
+
+Continuation controls are:
+
+- Additional **scored tokens** and/or optimizer-update caps (`0` means no cap;
+  without either cap, finish the source chunk). The first cap or source end wins.
+  Token caps stop at whole optimizer updates and may exceed the cap by one
+  accumulation group. Budgets apply to this invocation, not lifetime progress.
+- **Keep saved schedule** (default), **Hold current LR**, or **Sustain then
+  cooldown from current LR**. A new phase preserves optimizer moments and
+  starts at each group's actual current LR, without a jump to its original peak
+  or a new warmup. Its final LR ratio is relative to that current LR. Phase
+  provenance and cumulative token offsets are recorded in the next checkpoint.
+- A new unseen source-document count only when the previous chunk is complete.
+  Mid-chunk recovery keeps the original dataset and restores its committed
+  packed cursor. There is no implicit repetition or additional source chunk to
+  satisfy a budget larger than the remaining data.
+
+Full checkpoints already save all adaptive-clipping setup values
+(`adaptive_clip`, `clip_multiplier`, `clip_window`, `clip_min_history`) in
+`training_config`. They also save `training_state['adaptive_clipping']`, including
+its recent **raw norm window**, update count and clipped-update count. Resume
+loads that history before computing the next threshold; a new continuation LR
+phase leaves clipping configuration/history unchanged. Weights-only exports
+cannot restore this state. Model/optimizer state, schedule, RNG, loader order,
+cursor and metric histories remain part of the full checkpoint.
+
+Python callers can use `model.resume(..., max_tokens=100_000_000)` for an
+additional scored-token cap. Explicit new phases use
+`decoder.training_session.continuation_checkpoint(source, new_path, ...)`; the
+parent is never overwritten, and ordinary resume still validates the resulting
+schedule/state. Safe last-batch checkpoints from ResumableBatchSampler are
+recognized as completed chunks even if saved before the loop's epoch footer.
+Standard sampler recovery retains its original replay behavior.

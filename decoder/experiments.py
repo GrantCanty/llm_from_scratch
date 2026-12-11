@@ -10,7 +10,7 @@ import math
 
 import torch
 
-from .checkpoint import atomic_save, validate_resume_loader
+from .checkpoint import atomic_save, validate_resume_loader, epoch_is_complete
 from .decoder import Decoder
 from .model import GPTModel
 from .schedules import LearningRateSchedule
@@ -43,9 +43,19 @@ def checkpoint_summary(path):
                 training_config=deepcopy(payload['training_config']),
                 metadata=deepcopy(payload.get('metadata', {})),
                 updates=state['updates'], scored_tokens=state['scored_tokens'],
-                epoch=state['epoch'], epoch_complete=state['epoch_complete'],
+                epoch=state['epoch'], epoch_complete=epoch_is_complete(state),
                 lr_factor=factor, lr_phase=phase,
-                first_floor_update=state.get('lr_checkpoint_updates', {}).get('first_floor'))
+                first_floor_update=state.get('lr_checkpoint_updates', {}).get('first_floor'),
+                clipping=deepcopy(state.get('adaptive_clipping', {})),
+                checkpoint_policy={key: state.get('automatic_checkpointing', {}).get(key)
+                                   for key in ('every_evals', 'keep_recovery')},
+                loader_specs=deepcopy(state.get('loader_specs', {})),
+                sampler_progress={key: state.get('sampler_state', {}).get(key)
+                                  for key in ('position', 'dataset_length', 'batch_size')},
+                peak_learning_rates=deepcopy(state.get('warmup', {}).get('peak_lrs', [])),
+                current_learning_rates=[group['lr'] for group in (
+                    payload['optimizer_state_dict']['param_groups'] if 'param_groups' in payload['optimizer_state_dict'] else
+                    [group for name in ('AdamW', 'Muon') for group in payload['optimizer_state_dict'][name]['param_groups']])])
 
 
 def fork_checkpoint(source, destination, *, overrides, lineage):

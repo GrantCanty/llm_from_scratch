@@ -197,3 +197,20 @@ def direct_epoch(loader, sampler_state, device):
         restore_rng_state(current_rng, device)
         restore_loader_generators(loader, generators)
     return iterator
+
+
+def epoch_is_complete(state):
+    """Recognize a safe last-batch snapshot saved before the loop's epoch footer."""
+    if state.get('epoch_complete'):
+        return True
+    if not state.get('checkpoint_safe'):
+        return False
+    sampler = state.get('sampler_state')
+    if sampler is not None:
+        total = sampler['dataset_length']
+        if sampler.get('drop_last'):
+            total -= total % sampler['batch_size']
+        return sampler['position'] >= total
+    # Standard RandomSampler can still advance its generator while exhausting
+    # an iterator after the last batch. Let the existing replay path finish it.
+    return False

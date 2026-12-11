@@ -76,7 +76,7 @@ def _(code_repo):
     from decoder.packing import pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION
     from decoder.sampling import ResumableBatchSampler
     from decoder.training_session import (
-        continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run,
+        continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run, continuation_checkpoint,
     )
     from decoder.source_cache import load_cached_source, load_legacy_source
     from decoder.automatic_checkpoints import AutomaticCheckpointer
@@ -85,11 +85,12 @@ def _(code_repo):
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
     from decoder.plotting import save_training_figures
+    from decoder.experiments import checkpoint_summary
     return (
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
-        evaluate_split, write_run_metrics, upload_run, load_cached_source, load_legacy_source, AutomaticCheckpointer, install_fa4, save_training_figures,
+        evaluate_split, write_run_metrics, upload_run, load_cached_source, load_legacy_source, AutomaticCheckpointer, install_fa4, save_training_figures, checkpoint_summary, continuation_checkpoint,
     )
 
 
@@ -153,50 +154,111 @@ def _(checkpoint_files, mo, mode):
 
 
 @app.cell
-def _(mo):
-    settings = mo.ui.dictionary({
-        "rows": mo.ui.number(start=1, value=1_500_000, label="New source documents (roughly 1B tokens)"),
-        "validation_rows": mo.ui.number(start=1, value=30_000, label="Validation documents (fresh only)"),
-        "batch_size": mo.ui.number(start=1, value=16, label="Batch size (fresh only)"),
-        "context_length": mo.ui.number(start=2, value=1024, label="Context length (fresh only)"),
-        "emb_dim": mo.ui.number(start=8, value=768, label="Embedding width (fresh only)"),
-        "n_heads": mo.ui.number(start=1, value=12, label="Attention heads (fresh only)"),
-        "n_layers": mo.ui.number(start=1, value=14, label="Layers (fresh only)"),
-        "tokenizer": mo.ui.dropdown(["gpt2", "byte-utf8"], value="gpt2", label="Tokenizer (fresh only)"),
-        "optimizer_mode": mo.ui.dropdown(["Muon + AdamW", "AdamW only"], value="Muon + AdamW", label="Optimizer combination (fresh only)"),
-        "adamw_learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="AdamW peak learning rate (fresh only)"),
-        "muon_learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="Muon peak learning rate (fresh only; Muon + AdamW)"),
-        "weight_decay": mo.ui.number(start=0, value=0.1, label="AdamW weight decay (fresh only)"),
-        "muon_weight_decay": mo.ui.number(start=0, value=0.1, label="Muon weight decay (fresh only; Muon + AdamW)"),
-        "lr_decay": mo.ui.dropdown(["cosine", "constant"], value="cosine", label="LR schedule (fresh only)"),
-        "warmup_tokens": mo.ui.number(start=0, value=6_500_000, label="Warmup tokens; 0 disables (fresh only)"),
-        "sustain_tokens": mo.ui.number(start=0, value=100_000_000, label="Tokens at peak LR after warmup; cosine only (fresh only)"),
-        "cooldown_tokens": mo.ui.number(start=1, value=35_000_000, label="Cosine cooldown duration in tokens (fresh only)"),
-        "min_lr_ratio": mo.ui.number(start=0, stop=1, step=0.01, value=1/3, label="Final LR / peak LR; cosine only (fresh only)"),
-        "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=0.1, label="Dropout (fresh only)"),
-        "adaptive_clip": mo.ui.checkbox(value=True, label="Adaptive gradient clipping (fresh only)"),
-        "clip_multiplier": mo.ui.number(start=0.01, value=3.0, label="Clipping multiplier (fresh only)"),
-        "clip_window": mo.ui.number(start=1, value=100, label="Clipping history window (fresh only)"),
-        "clip_min_history": mo.ui.number(start=1, value=20, label="Clipping minimum history (fresh only)"),
-        "update_norm_interval": mo.ui.number(start=0, value=100, label="Parameter/gradient diagnostics every N updates; 0 disables (fresh only)"),
-        "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates (fresh only)"),
-        "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
-        "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
+def _(checkpoint_picker, checkpoint_revision, checkpoint_summary, hf_token, hub, mode, repo_input):
+    selected_checkpoint_path = None
+    selected_checkpoint = None
+    if mode.value == "Continue training" and checkpoint_picker.value:
+        selected_checkpoint_path = hub.hf_hub_download(
+            repo_input.value, filename=checkpoint_picker.value,
+            revision=checkpoint_revision, repo_type="model", token=hf_token)
+        selected_checkpoint = checkpoint_summary(selected_checkpoint_path)
+    return selected_checkpoint_path, selected_checkpoint
+
+
+@app.cell
+def _(mo, mode, selected_checkpoint):
+    _common = {
         "checkpoint_every_evals": mo.ui.number(start=0, value=100, label="Recovery checkpoint every N evaluations; 0 disables"),
         "checkpoint_keep": mo.ui.number(start=1, value=3, label="Local recovery checkpoints to keep (milestones kept separately)"),
         "checkpoint_lr_milestones": mo.ui.checkbox(value=True, label="Checkpoint peak LR boundaries, cooldown start and LR floor"),
         "checkpoint_upload": mo.ui.checkbox(value=True, label="Upload automatic checkpoints to Hugging Face during training"),
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
-    }).form(submit_button_label="Accept setup and train")
-    mo.vstack([
-        mo.md("**Muon + AdamW** uses Muon for hidden weight matrices and AdamW for "
-              "embeddings, the output head, biases and normalization parameters. "
-              "Set each optimizer's peak learning rate separately. The shared schedule "
-              "scales each peak by the same factor. AdamW only ignores Muon settings. "
-              "Continued runs restore both rates from the checkpoint."),
-        settings,
-    ])
+    }
+    if mode.value == "Continue training":
+        mo.stop(selected_checkpoint is None, mo.md("Choose a checkpoint to load its saved training setup."))
+        _saved = selected_checkpoint
+        _cfg = _saved['training_config']
+        _meta = _saved['metadata']
+        _clip = _saved['clipping']
+        _policy = _meta.get('checkpoint_policy', _saved.get('checkpoint_policy', {}))
+        _common['checkpoint_every_evals'] = mo.ui.number(start=0, value=_policy.get('every_evals') if _policy.get('every_evals') is not None else 100,
+            label="Recovery checkpoint every N evaluations; 0 disables")
+        _common['checkpoint_keep'] = mo.ui.number(start=1, value=_policy.get('keep_recovery') or 3,
+            label="Local recovery checkpoints to keep (milestones kept separately)")
+        _common['checkpoint_lr_milestones'] = mo.ui.checkbox(value=_policy.get('lr_milestones', True), label="Checkpoint LR milestones")
+        _common['checkpoint_upload'] = mo.ui.checkbox(value=_policy.get('upload', True), label="Upload automatic checkpoints during training")
+        _sampler = _saved['loader_specs'].get('train', {}).get('resumable_batch_sampler', {})
+        _description = "Continue from the saved model, tokenizer, batch/packing and clipping configuration."
+        _readonly = [
+            {"setting": "Tokenizer", "saved_value": str(_meta.get('tokenizer', {}))},
+            {"setting": "Model", "saved_value": str(_saved['model_config'])},
+            {"setting": "Source range", "saved_value": str(_meta.get('source_range', {}))},
+            {"setting": "Updates / scored tokens", "saved_value": f"{_saved['updates']:,} / {_saved['scored_tokens']:,}"},
+            {"setting": "Committed packed examples / dataset examples", "saved_value": str(_saved['sampler_progress'])},
+            {"setting": "Batch size / accumulation", "saved_value": f"{_sampler.get('batch_size')} / {_cfg['accumulation_steps']}"},
+            {"setting": "Optimizer / current learning rates", "saved_value": f"{_cfg['optimizer_type']} / {_saved['current_learning_rates']}"},
+            {"setting": "Saved LR phase", "saved_value": _saved['lr_phase']},
+            {"setting": "Gradient clipping", "saved_value": str({key: _cfg.get(key) for key in ('adaptive_clip', 'clip_multiplier', 'clip_window', 'clip_min_history')})},
+            {"setting": "Clipping history restored", "saved_value": f"{len(_clip.get('norms', []))} norms; {_clip.get('updates', 0)} updates; {_clip.get('clipped_updates', 0)} clipped"},
+        ]
+        mo.output.append(mo.md("**Saved configuration (read-only)**"))
+        mo.output.append(mo.ui.table(_readonly))
+        _fields = {
+            "max_tokens": mo.ui.number(start=0, value=0, label="Additional scored-token budget; 0 = finish this source chunk"),
+            "max_updates": mo.ui.number(start=0, value=0, label="Additional optimizer-update cap; 0 = no extra cap"),
+            "continuation_schedule": mo.ui.dropdown(
+                ["Keep saved schedule", "Sustain then cooldown from current LR", "Hold current LR"],
+                value="Keep saved schedule", label="Continuation LR policy"),
+            "additional_sustain_tokens": mo.ui.number(start=0, value=0, label="New phase only: additional tokens at CURRENT LR"),
+            "additional_cooldown_tokens": mo.ui.number(start=1, value=35_000_000, label="New phase only: additional cooldown tokens"),
+            "continuation_min_lr_ratio": mo.ui.number(start=0, stop=1, value=_cfg.get('min_lr_ratio', .1), label="New phase only: final LR / CURRENT LR"),
+        }
+        if _saved['epoch_complete']:
+            _fields['rows'] = mo.ui.number(start=1, value=_meta.get('source_range', {}).get('row_count', 1_500_000),
+                label="Unseen source documents to prepare for the next chunk")
+        else:
+            mo.output.append(mo.md("This checkpoint is partway through its source chunk: its original range "
+                                   "and packed cursor will be restored. No new source range is selected."))
+        mo.output.append(mo.md("Token/update budgets stop at a completed optimizer update; the first cap or "
+                               "the source chunk's end wins. A new LR phase starts from the saved CURRENT "
+                               "rates, with no reset to the old peak or warmup. Keep saved schedule is the default."))
+    else:
+        _description = ("Choose fresh model/data settings. Muon + AdamW uses Muon for hidden weight "
+                        "matrices and AdamW for embeddings, output head, biases and normalization; "
+                        "their peak learning rates are independent.")
+        _fields = {
+            "rows": mo.ui.number(start=1, value=1_500_000, label="New source documents (roughly 1B tokens)"),
+            "validation_rows": mo.ui.number(start=1, value=30_000, label="Validation documents (fresh only)"),
+            "batch_size": mo.ui.number(start=1, value=16, label="Batch size (fresh only)"),
+            "context_length": mo.ui.number(start=2, value=1024, label="Context length (fresh only)"),
+            "emb_dim": mo.ui.number(start=8, value=768, label="Embedding width (fresh only)"),
+            "n_heads": mo.ui.number(start=1, value=12, label="Attention heads (fresh only)"),
+            "n_layers": mo.ui.number(start=1, value=14, label="Layers (fresh only)"),
+            "tokenizer": mo.ui.dropdown(["gpt2", "byte-utf8"], value="gpt2", label="Tokenizer (fresh only)"),
+            "optimizer_mode": mo.ui.dropdown(["Muon + AdamW", "AdamW only"], value="Muon + AdamW", label="Optimizer combination (fresh only)"),
+            "adamw_learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="AdamW peak learning rate (fresh only)"),
+            "muon_learning_rate": mo.ui.number(start=0.000001, value=0.00085, label="Muon peak learning rate (fresh only; Muon + AdamW)"),
+            "weight_decay": mo.ui.number(start=0, value=0.1, label="AdamW weight decay (fresh only)"),
+            "muon_weight_decay": mo.ui.number(start=0, value=0.1, label="Muon weight decay (fresh only; Muon + AdamW)"),
+            "lr_decay": mo.ui.dropdown(["cosine", "constant"], value="cosine", label="LR schedule (fresh only)"),
+            "warmup_tokens": mo.ui.number(start=0, value=6_500_000, label="Warmup tokens; 0 disables (fresh only)"),
+            "sustain_tokens": mo.ui.number(start=0, value=100_000_000, label="Tokens at peak LR after warmup; cosine only (fresh only)"),
+            "cooldown_tokens": mo.ui.number(start=1, value=35_000_000, label="Cosine cooldown duration in tokens (fresh only)"),
+            "min_lr_ratio": mo.ui.number(start=0, stop=1, step=0.01, value=1/3, label="Final LR / peak LR; cosine only (fresh only)"),
+            "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=0.1, label="Dropout (fresh only)"),
+            "adaptive_clip": mo.ui.checkbox(value=True, label="Adaptive gradient clipping (fresh only)"),
+            "clip_multiplier": mo.ui.number(start=0.01, value=3.0, label="Clipping multiplier (fresh only)"),
+            "clip_window": mo.ui.number(start=1, value=100, label="Clipping history window (fresh only)"),
+            "clip_min_history": mo.ui.number(start=1, value=20, label="Clipping minimum history (fresh only)"),
+            "update_norm_interval": mo.ui.number(start=0, value=100, label="Parameter/gradient diagnostics every N updates; 0 disables (fresh only)"),
+            "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates (fresh only)"),
+            "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
+            "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
+        }
+    _fields.update(_common)
+    settings = mo.ui.dictionary(_fields).form(submit_button_label="Accept setup and train")
+    mo.vstack([mo.md(_description), settings])
     return (settings,)
 
 
@@ -204,7 +266,7 @@ def _(mo):
 def _(
     LearningRateSchedule, PACKING_SCHEMA_VERSION, checkpoint_picker, checkpoint_revision,
     continuation_plan, deepcopy, hf_api, hf_token, hub, json, legacy_recipe,
-    mo, mode, repo_input, settings, torch, version,
+    mo, mode, repo_input, selected_checkpoint_path, settings, torch, version,
 ):
     mo.stop(settings.value is None, mo.md("Accept the setup to start training."))
     _settings = settings.value
@@ -212,12 +274,10 @@ def _(
     new_data = False
     if mode.value == "Continue training":
         mo.stop(not checkpoint_picker.value, mo.md("Select a full training checkpoint."))
-        model_path = hub.hf_hub_download(
-            repo_input.value, filename=checkpoint_picker.value,
-            revision=checkpoint_revision, repo_type="model", token=hf_token)
+        model_path = selected_checkpoint_path
         _payload = torch.load(model_path, map_location="cpu", weights_only=True)
         data_recipe, new_data = continuation_plan(
-            _payload, int(_settings["rows"]), json.loads(legacy_recipe.value or "{}"))
+            _payload, int(_settings.get("rows", 1)), json.loads(legacy_recipe.value or "{}"))
         model_config = deepcopy(_payload["model_config"])
         training_config = deepcopy(_payload["training_config"])
         saved_loader_specs = deepcopy(_payload["training_state"].get("loader_specs", {}))
@@ -225,6 +285,7 @@ def _(
             key: _payload["training_state"].get(key)
             for key in ("updates", "scored_tokens", "epoch", "epoch_complete")
         }
+        saved_progress['epoch_complete'] = new_data
         del _payload  # Release the RAM copy; the downloaded file stays on disk.
     else:
         _revision = hf_api.dataset_info("HuggingFaceFW/fineweb").sha
@@ -288,6 +349,14 @@ def _(
                 "config": model_config, "training": training_config,
                 "cache_dir": _settings["cache_dir"], "output_dir": _settings["output_dir"],
                 "upload_repo": repo_input.value.strip(),
+                "parent_reference": {"repo": repo_input.value.strip(), "revision": checkpoint_revision,
+                                     "filename": checkpoint_picker.value},
+                "continuation": {"max_tokens": int(_settings.get("max_tokens", 0)),
+                                 "max_updates": int(_settings.get("max_updates", 0)),
+                                 "schedule": _settings.get("continuation_schedule", "Keep saved schedule"),
+                                 "sustain_tokens": int(_settings.get("additional_sustain_tokens", 0)),
+                                 "cooldown_tokens": int(_settings.get("additional_cooldown_tokens", 0)),
+                                 "min_lr_ratio": _settings.get("continuation_min_lr_ratio", .1)},
                 "checkpointing": {"every_evals": int(_settings["checkpoint_every_evals"]),
                                   "keep_recovery": int(_settings["checkpoint_keep"]),
                                   "lr_milestones": _settings["checkpoint_lr_milestones"],
@@ -301,7 +370,8 @@ def _(
           f"Muon peak LR: `{training_config.get('muon_learning_rate')}`\n\n"
           f"LR schedule: `{ {key: training_config.get(key) for key in ('lr_decay', 'warmup_tokens', 'lr_sustain_tokens', 'decay_tokens', 'min_lr_ratio')} }`\n\n"
           "Decay tokens above are the cumulative end of warmup + sustain + cooldown. "
-          "Constant LR ignores sustain/cooldown. Continued runs use saved training settings.")
+          "Constant LR ignores sustain/cooldown. Saved configuration above is the starting point; "
+          f"continuation policy: `{run_plan['continuation']}`.")
     return (run_plan,)
 
 
@@ -429,7 +499,7 @@ def _(install_fa4, run_plan):
 
 @app.cell
 def _(
-    AutomaticCheckpointer, Decoder, Path, code_revision, datetime, deepcopy, fa4, hf_api,
+    AutomaticCheckpointer, Decoder, Path, code_revision, continuation_checkpoint, datetime, deepcopy, fa4, hf_api,
     mo, prepared_scored_tokens, recipe, run_plan,
     tokenized_train, tokenizer, train_data, train_loader,
     val_data, val_loader, write_run_metrics,
@@ -459,6 +529,21 @@ def _(
     checkpoint_path = str(run_directory / "model.pth")
     metrics_path = str(run_directory / "metrics.json")
     _policy = run_plan["checkpointing"]
+    _continuation = run_plan["continuation"]
+    _resume_path = run_plan["model_path"]
+    _schedule_file = None
+    if _resume_path is not None and _continuation['schedule'] != 'Keep saved schedule':
+        _schedule_file = run_directory / '.continuation_input.pth'
+        _new_phase = _continuation['schedule'] == 'Sustain then cooldown from current LR'
+        continuation_checkpoint(_resume_path, _schedule_file,
+            sustain_tokens=_continuation['sustain_tokens'] if _new_phase else 0,
+            cooldown_tokens=_continuation['cooldown_tokens'] if _new_phase else 0,
+            min_lr_ratio=_continuation['min_lr_ratio'], parent_reference=run_plan['parent_reference'])
+        _resume_path = str(_schedule_file)
+        # The modified checkpoint owns the appended schedule provenance.
+        _recipe.pop('continuation_schedules', None)
+    _recipe['continuation_budget'] = _continuation
+    _recipe['checkpoint_policy'] = _policy
     _checkpointer = AutomaticCheckpointer(
         run_directory, run_id=run_id, every_evals=_policy["every_evals"],
         keep_recovery=_policy["keep_recovery"], metadata=_recipe, code_revision=code_revision,
@@ -467,7 +552,9 @@ def _(
     try:
         if run_plan["model_path"] is not None:
             train_results = model.resume(
-                run_plan["model_path"], train_loader, val_loader,
+                _resume_path, train_loader, val_loader,
+                max_tokens=_continuation['max_tokens'] or None,
+                max_updates=_continuation['max_updates'] or None,
                 new_data=run_plan["new_data"], flash_attn_func=_kernel, bpb_eval=_bpb,
                 on_evaluation=_checkpointer, checkpoint_lr_milestones=_policy["lr_milestones"],
                 **({} if run_plan["new_data"] else {"num_epochs": run_plan["resume_epoch_target"]}))
@@ -492,7 +579,11 @@ def _(
                     print("Update was interrupted before a safe boundary. Resume the previous checkpoint.")
         finally:
             # Uploads overlap optimizer updates; only session exit waits for them.
-            _checkpointer.close(model)
+            try:
+                _checkpointer.close(model)
+            finally:
+                if _schedule_file is not None:
+                    _schedule_file.unlink(missing_ok=True)
     mo.md(f"Training finished. Full checkpoint: `{checkpoint_path}`")
     return checkpoint_path, metrics_path, model, run_directory, run_id, train_results
 

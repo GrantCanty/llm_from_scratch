@@ -7,7 +7,7 @@ from .memory import release_optimizer, memory_report, collect_device_cache
 from pathlib import Path
 from .checkpoint import (cpu_snapshot, atomic_save, rng_state, restore_rng_state,
                          restore_loader_generators, validate_resume_loader, loader_generator_state,
-                         validate_optimizer_snapshot)
+                         validate_optimizer_snapshot, epoch_is_complete)
 
 
 class Decoder():
@@ -58,7 +58,7 @@ class Decoder():
               muon_learning_rate=None, muon_weight_decay=.1, muon_momentum=.95,
               muon_nesterov=True, muon_adjust_lr_fn='match_rms_adamw', muon_ns_steps=5,
               accumulation_steps=1, adaptive_clip=False, clip_window=100,
-              clip_multiplier=3., clip_min_history=20, max_updates=None,
+              clip_multiplier=3., clip_min_history=20, max_updates=None, max_tokens=None,
               lr_decay='constant', decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
               lr_sustain_steps=0, lr_sustain_tokens=0, bpb_eval=None,
               on_evaluation=None, checkpoint_lr_milestones=False):
@@ -137,7 +137,7 @@ class Decoder():
                                                      accumulation_steps=accumulation_steps,
                                                      adaptive_clip=adaptive_clip, clip_window=clip_window,
                                                      clip_multiplier=clip_multiplier, clip_min_history=clip_min_history,
-                                                     training_state=self.training_state, max_updates=max_updates,
+                                                     training_state=self.training_state, max_updates=max_updates, max_tokens=max_tokens,
                                                      lr_decay=lr_decay, decay_steps=decay_steps,
                                                      decay_tokens=decay_tokens, min_lr_ratio=min_lr_ratio,
                                                      lr_sustain_steps=lr_sustain_steps, lr_sustain_tokens=lr_sustain_tokens,
@@ -157,12 +157,14 @@ class Decoder():
             self.training_results = self.training_state.get('evaluation_results', self.training_results)
 
     def resume(self, checkpoint_path, train_loader, val_loader, *, num_epochs=None,
-               flash_attn_func=None, expected_metadata=None, max_updates=None,
+               flash_attn_func=None, expected_metadata=None, max_updates=None, max_tokens=None,
                new_data=False, bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
         """Continue a full checkpoint, or retained state when checkpoint_path=None.
 
         num_epochs is the TOTAL target, including epochs already completed.
         max_updates optionally stops this call at a completed update boundary.
+        max_tokens caps additional scored targets in THIS call; the final update
+        may exceed the token cap because accumulation groups remain atomic.
         Deterministic map-style loaders with num_workers=0 support standard
         samplers (prefix replay) or ResumableBatchSampler (direct committed
         position). Fixed batch lists/tuples also work. Preserve data identity.
@@ -198,6 +200,7 @@ class Decoder():
         if not state.get('checkpoint_safe'):
             raise ValueError('Cannot resume an incomplete optimizer update')
         from numbers import Integral
+        state['epoch_complete'] = epoch_is_complete(state)
         next_epoch = state['epoch'] + int(state['epoch_complete'])
         if new_data:
             if not state['epoch_complete']:
@@ -219,6 +222,9 @@ class Decoder():
         if max_updates is not None and (isinstance(max_updates, bool) or
                 not isinstance(max_updates, Integral) or max_updates < 1):
             raise ValueError('max_updates must be a positive integer or None')
+        if max_tokens is not None and (isinstance(max_tokens, bool) or
+                not isinstance(max_tokens, Integral) or max_tokens < 1):
+            raise ValueError('max_tokens must be a positive integer or None')
         specs = state.get('loader_specs', {})
         validate_resume_loader(train_loader, specs.get('train'))
         validate_resume_loader(val_loader, specs.get('val'))
@@ -303,7 +309,7 @@ class Decoder():
                 accumulation_steps=config['accumulation_steps'], adaptive_clip=config['adaptive_clip'],
                 clip_window=config['clip_window'], clip_multiplier=config['clip_multiplier'],
                 clip_min_history=config['clip_min_history'], training_state=self.training_state,
-                resume_state=state, max_updates=max_updates,
+                resume_state=state, max_updates=max_updates, max_tokens=max_tokens,
                 lr_decay=config.get('lr_decay', 'constant'), decay_steps=config.get('decay_steps', 0),
                 decay_tokens=config.get('decay_tokens', 0), min_lr_ratio=config.get('min_lr_ratio', .1),
                 lr_sustain_steps=config.get('lr_sustain_steps', 0),

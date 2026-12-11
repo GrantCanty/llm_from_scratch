@@ -2,7 +2,7 @@ import torch
 from . import transformer
 from . import utils
 from .optimizers import optimizer_group_metadata
-from .checkpoint import (rng_state, loader_generator_state, loader_spec, replay_epoch, direct_epoch, cpu_snapshot)
+from .checkpoint import (rng_state, loader_generator_state, loader_spec, replay_epoch, direct_epoch, cpu_snapshot, epoch_is_complete)
 from .training_controls import AdaptiveGradientClipper, scored_microbatch_groups, validate_accumulation_steps
 from .schedules import LearningRateSchedule
 from .evaluation import evaluate_bpb
@@ -117,7 +117,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                                 *, warmup_steps=0, warmup_tokens=0, update_history=None, update_norm_interval=100,
                                 accumulation_steps=1, adaptive_clip=False, clip_window=100,
                                 clip_multiplier=3., clip_min_history=20, training_state=None,
-                                resume_state=None, max_updates=None, lr_decay='constant',
+                                resume_state=None, max_updates=None, max_tokens=None, lr_decay='constant',
                                 decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
                                 lr_sustain_steps=0, lr_sustain_tokens=0,
                                 bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
@@ -147,6 +147,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
     if max_updates is not None and (isinstance(max_updates, bool) or
             not isinstance(max_updates, Integral) or max_updates < 1):
         raise ValueError('max_updates must be a positive integer or None')
+    if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, Integral) or max_tokens < 1):
+        raise ValueError('max_tokens must be a positive integer or None')
     if training_state is None and (resumable_sampler(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
@@ -180,6 +182,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
             if previous_peak is not None:
                 peak_reserves.append(previous_peak)
     stop_update = global_step + 1 + max_updates if max_updates is not None else None
+    stop_tokens = tokens_seen + max_tokens if max_tokens is not None else None
 
     def results():
         values = (train_losses, train_loss_by_pos_list, val_losses, val_loss_by_pos_list,
@@ -433,9 +436,11 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                     for reason in reasons[1:]:
                         run_evaluation((reason,))
 
-                if stop_update is not None and global_step + 1 >= stop_update:
+                if ((stop_update is not None and global_step + 1 >= stop_update)
+                        or (stop_tokens is not None and tokens_seen >= stop_tokens)):
                     if training_state is not None:
                         training_state['status'] = 'stopped'
+                        training_state['epoch_complete'] = epoch_is_complete(training_state)
                     return results()
 
             commit_loader_position(train_loader, training_state)
