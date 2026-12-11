@@ -130,6 +130,7 @@ class ContinuationSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             plan = dict(config={}, model_path='parent.pth', new_data=False, output_dir=directory,
                 upload_repo='owner/model', resume_epoch_target=1,
+                parent_reference=dict(repo='owner/model', revision='abc', filename='parent/model.pth'),
                 continuation=dict(max_tokens=100, max_updates=2, schedule='Keep saved schedule'),
                 checkpointing=dict(every_evals=100, keep_recovery=3, upload=False, lr_milestones=True))
             args = dict(AutomaticCheckpointer=Mock(), Decoder=Mock(return_value=model), Path=Path,

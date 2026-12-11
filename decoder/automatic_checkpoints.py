@@ -4,6 +4,7 @@ from copy import deepcopy
 from numbers import Integral
 from pathlib import Path
 import shutil
+import json
 
 from .training_session import write_run_metrics
 
@@ -23,6 +24,35 @@ class AutomaticCheckpointer:
         self.api, self.repo_id = api, repo_id
         self._executor = None
         self._uploads = {}
+        self.milestone_references = {}
+
+    def inherit_milestones(self, api, parent):
+        """Reference existing milestones from the selected parent run, never other runs."""
+        repo, revision = parent['repo'], parent['revision']
+        files = set(api.list_repo_files(repo_id=repo, repo_type='model', revision=revision))
+        filename = parent['filename']
+        root = filename.split('/checkpoints/')[0] if '/checkpoints/' in filename else str(Path(filename).parent)
+        prefix = '' if root == '.' else root + '/'
+        references = deepcopy(self.metadata.get('milestone_references', {}))
+        # Validate inherited references too: an absent file must not suppress a save.
+        valid = {}
+        for reason, ref in references.items():
+            available = files if (ref['repo'], ref['revision']) == (repo, revision) else set(
+                api.list_repo_files(repo_id=ref['repo'], repo_type='model', revision=ref['revision']))
+            if ref['filename'] in available:
+                valid[reason] = ref
+        for path in sorted(files):
+            if not path.startswith(prefix + 'checkpoints/') or not path.endswith('/model.pth'):
+                continue
+            name = path[len(prefix + 'checkpoints/'):].split('/')[0]
+            for reason in ('first_peak', 'last_peak', 'first_cooldown', 'first_floor'):
+                if name.startswith(reason + '_eval_'):
+                    valid[reason] = dict(repo=repo, revision=revision, filename=path)
+        self.milestone_references = valid
+        self.metadata['milestone_references'] = deepcopy(valid)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        (self.directory / 'milestone_references.json').write_text(
+            json.dumps(dict(parent=parent, milestones=valid), indent=2) + '\n')
 
     def _collect_uploads(self, decoder, *, wait=False):
         # Only the training/notebook thread mutates checkpoint state. The upload
@@ -96,7 +126,8 @@ class AutomaticCheckpointer:
         self._collect_uploads(decoder)
         periodic = (self.every_evals > 0 and event['evaluation'] % self.every_evals == 0
                     and state.get('last_recovery_evaluation') != event['evaluation'])
-        milestones = [reason for reason in event['reasons'] if reason in ('first_peak', 'last_peak', 'first_cooldown', 'first_floor')]
+        milestones = [reason for reason in event['reasons'] if reason in ('first_peak', 'last_peak', 'first_cooldown', 'first_floor')
+                      and reason not in self.milestone_references]
         if not milestones and not periodic:
             return
         before = deepcopy(state)

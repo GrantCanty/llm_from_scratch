@@ -549,6 +549,9 @@ def _(
         keep_recovery=_policy["keep_recovery"], metadata=_recipe, code_revision=code_revision,
         api=hf_api if _policy["upload"] else None, repo_id=run_plan["upload_repo"],
     )
+    if run_plan["model_path"] is not None:
+        _checkpointer.inherit_milestones(hf_api, run_plan['parent_reference'])
+        _recipe['milestone_references'] = deepcopy(_checkpointer.milestone_references)
     try:
         if run_plan["model_path"] is not None:
             train_results = model.resume(

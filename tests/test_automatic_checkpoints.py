@@ -13,6 +13,23 @@ from tests import test_resume
 
 
 class AutomaticCheckpointTests(unittest.TestCase):
+    def test_existing_remote_milestone_is_referenced_without_saving(self):
+        api = Mock()
+        api.list_repo_files.return_value = [
+            'parent/checkpoints/first_peak_eval_000001_update_00000001/model.pth',
+            'unrelated/checkpoints/last_peak_eval_000002_update_00000002/model.pth']
+        with tempfile.TemporaryDirectory() as directory:
+            writer = AutomaticCheckpointer(directory, run_id='continued', every_evals=0)
+            writer.inherit_milestones(api, dict(repo='owner/model', revision='abc', filename='parent/model.pth'))
+            decoder = Mock()
+            decoder.training_state = {}
+            writer(decoder, dict(reasons=['first_peak'], evaluation=1, update=1))
+            decoder.save_checkpoint.assert_not_called()
+            refs = json.loads((Path(directory) / 'milestone_references.json').read_text())
+            self.assertEqual(set(refs['milestones']), {'first_peak'})
+            self.assertEqual(refs['milestones']['first_peak']['revision'], 'abc')
+            self.assertFalse((Path(directory) / 'checkpoints').exists())
+
     def make_decoder(self):
         return test_resume.ResumeTests().make_decoder()
 

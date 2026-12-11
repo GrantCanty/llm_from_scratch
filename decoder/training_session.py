@@ -195,7 +195,7 @@ def upload_run(api, repo_id, run_directory, run_id):
             raise FileNotFoundError(folder / filename)
     return api.upload_folder(
         repo_id=repo_id, repo_type='model', folder_path=str(folder), path_in_repo=run_id,
-        allow_patterns=['model.pth', 'metrics.json', '*.png'],
+        allow_patterns=['model.pth', 'metrics.json', 'milestone_references.json', '*.png'],
         commit_message=f'Save training run {run_id} with evaluation metrics',
     )
 
