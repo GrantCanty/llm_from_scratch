@@ -64,8 +64,24 @@ class AutomaticCheckpointer:
             try:
                 future.result()
             except Exception as exc:
-                print(f'Checkpoint upload failed ({type(exc).__name__}); local snapshot retained at '
-                      f'{self.directory / "checkpoints" / name}')
+                response = getattr(exc, 'response', None)
+                status = getattr(response, 'status_code', None)
+                details = dict(error_type=type(exc).__name__, message=str(exc),
+                               http_status=status, request_id=getattr(exc, 'request_id', None),
+                               server_message=getattr(exc, 'server_message', None),
+                               repo=self.repo_id, path_in_repo=f'{self.run_id}/checkpoints/{name}')
+                folder = self.directory / 'checkpoints' / name
+                print(f"Checkpoint upload failed ({type(exc).__name__}"
+                      f"{f', HTTP {status}' if status is not None else ''}): {exc}"
+                      f"; local snapshot retained at {folder}")
+                if details['server_message'] and details['server_message'] not in str(exc):
+                    print(f"Hub server message: {details['server_message']}")
+                if details['request_id']:
+                    print(f"Hub request ID: {details['request_id']}")
+                try:
+                    (folder / 'upload_error.json').write_text(json.dumps(details, indent=2) + '\n')
+                except OSError as log_error:
+                    print(f'Could not write upload_error.json: {log_error}')
             else:
                 pending[:] = [item for item in pending
                               if not (item['run_id'] == self.run_id and item['name'] == name)]

@@ -30,6 +30,35 @@ class AutomaticCheckpointTests(unittest.TestCase):
             self.assertEqual(refs['milestones']['first_peak']['revision'], 'abc')
             self.assertFalse((Path(directory) / 'checkpoints').exists())
 
+    def test_upload_error_logs_http_status_message_and_request_id(self):
+        from concurrent.futures import Future
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            writer = AutomaticCheckpointer(directory, run_id='run', repo_id='owner/model')
+            folder = Path(directory) / 'checkpoints' / 'recovery'
+            folder.mkdir(parents=True)
+            error = RuntimeError('Invalid commit payload')
+            error.response = SimpleNamespace(status_code=400)
+            error.request_id = 'request-123'
+            error.server_message = 'Too many files'
+            future = Future()
+            future.set_exception(error)
+            writer._uploads['recovery'] = future
+            decoder = Mock(training_state={'automatic_checkpointing': {
+                'pending_uploads': [{'run_id': 'run', 'name': 'recovery'}]}})
+            output = StringIO()
+            with redirect_stdout(output):
+                writer._collect_uploads(decoder)
+            self.assertIn('HTTP 400', output.getvalue())
+            self.assertIn('Invalid commit payload', output.getvalue())
+            self.assertIn('request-123', output.getvalue())
+            details = json.loads((folder / 'upload_error.json').read_text())
+            self.assertEqual(details['server_message'], 'Too many files')
+            self.assertEqual(details['http_status'], 400)
+            self.assertEqual(len(decoder.training_state['automatic_checkpointing']['pending_uploads']), 1)
+
     def make_decoder(self):
         return test_resume.ResumeTests().make_decoder()
 
