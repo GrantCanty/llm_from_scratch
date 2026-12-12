@@ -42,36 +42,18 @@ class GPTModel(torch.nn.Module):
         batch_size, seq_len = in_idx.shape
         if seq_len > self.pos_emb.num_embeddings:
             raise ValueError("Input sequence exceeds the model context length")
-        if attention_mask is not None:
-            if attention_mask.shape != in_idx.shape:
-                raise ValueError("attention_mask must have the same shape as input IDs")
-            attention_mask = attention_mask.to(device=in_idx.device, dtype=torch.bool)
-            if not attention_mask[:, 0].all():
-                raise ValueError("Use nonempty, right-padded sequences")
-        if document_ids is not None:
-            document_ids = document_ids.to(in_idx.device)
-            if document_ids.shape != in_idx.shape:
-                raise ValueError("document_ids must have the same shape as input IDs")
-            valid = attention_mask if attention_mask is not None else torch.ones_like(in_idx, dtype=torch.bool)
-            if (document_ids[valid] < 0).any() or ((document_ids[:, 1:] < document_ids[:, :-1]) & valid[:, 1:]).any():
-                raise ValueError("Valid document_ids must be nonnegative and nondecreasing")
-            offsets = torch.arange(seq_len, device=in_idx.device).expand_as(in_idx)
-            starts = torch.cat((torch.ones_like(in_idx[:, :1], dtype=torch.bool),
-                                document_ids[:, 1:] != document_ids[:, :-1]), dim=1)
-            expected = offsets - torch.where(starts, offsets, 0).cummax(1).values
-            expected = expected.masked_fill(~valid, 0)
-            if position_ids is not None and not torch.equal(position_ids.to(in_idx.device), expected):
-                raise ValueError("position_ids must reset at each visible document segment")
-            position_ids = expected
-        elif position_ids is None:
-            position_ids = torch.arange(seq_len, device=in_idx.device)
-        position_ids = position_ids.to(in_idx.device)
+        from .packed_metadata import build_packed_metadata
+        seq_meta = build_packed_metadata(
+            in_idx, attention_mask=attention_mask,
+            document_ids=document_ids, position_ids=position_ids,
+        )
         tok_embeds = self.tok_emb(in_idx)
-        pos_embeds = self.pos_emb(position_ids)
+        pos_embeds = self.pos_emb(seq_meta.position_ids)
         x = tok_embeds + pos_embeds
         x = self.drop_emb(x)
         for block in self.trf_blocks:
-            x = block(x, attention_mask=attention_mask, document_ids=document_ids)
+            x = block(x, attention_mask=seq_meta.attention_mask,
+                      document_ids=seq_meta.document_ids, seq_meta=seq_meta)
         x = self.final_norm(x)
         logits = self.out_head(x)
         return logits

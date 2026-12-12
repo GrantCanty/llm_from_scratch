@@ -163,7 +163,9 @@ def _(Path, api, code_revision, datetime, experiment_plan, fa4, run_experiments)
     comparison = run_experiments(
         baseline_path=experiment_plan['baseline_path'], parents=experiment_plan['parents'],
         variants=experiment_plan['variants'], output_directory=experiment_directory,
-        run_id=experiment_id, cache_root=_settings['cache_root'], flash_attn_func=fa4.flash_attn_func,
+        run_id=experiment_id, cache_root=_settings['cache_root'],
+        flash_attn_func=fa4.flash_attn_func,
+        flash_attn_varlen_func=getattr(fa4, 'flash_attn_varlen_func', None),
         baseline_reference=experiment_plan['baseline_reference'],
         evaluation_rows=int(_settings['evaluation_rows']), evaluation_batch_size=int(_settings['evaluation_batch_size']),
         additional_updates=int(_settings['additional_updates']), strict_token_budget=_settings['strict_tokens'],

@@ -175,7 +175,7 @@ def write_run_metrics(decoder, path, *, run_id, status, code_revision=None):
             'epoch', 'epoch_complete', 'updates', 'scored_tokens', 'examples_consumed')},
         'metadata': decoder.checkpoint_metadata,
         'model_config': {key: value for key, value in decoder.GPT_CONFIG.items()
-                         if key != 'flash_attn_func'},
+                         if key not in ('flash_attn_func', 'flash_attn_varlen_func')},
         'training_config': decoder.training_config,
         'evaluation_history': history,
         'automatic_checkpointing': state.get('automatic_checkpointing', {}),

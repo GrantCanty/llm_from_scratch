@@ -80,16 +80,17 @@ class MultiHeadedAttentionWrapper(torch.nn.Module):
 
 class MultiHeadedAttention(torch.nn.Module):
     def __init__(self, d_in, d_out, context_len, dropout, num_heads, qkv_bias=False,
-                 attention_backend="sdpa", flash_attn_func=None):
+                 attention_backend="sdpa", flash_attn_func=None, flash_attn_varlen_func=None):
         super().__init__()
         assert d_out % num_heads == 0, "d_out must be divisible by num_heads"
 
         if attention_backend not in ("sdpa", "fa4"):
             raise ValueError("attention_backend must be 'sdpa' or 'fa4'")
-        if attention_backend == "fa4" and not callable(flash_attn_func):
-            raise ValueError("Pass flash_attn_func=fa4.flash_attn_func for the fa4 backend")
+        if attention_backend == "fa4" and not (callable(flash_attn_func) or callable(flash_attn_varlen_func)):
+            raise ValueError("Pass flash_attn_func or flash_attn_varlen_func for the fa4 backend")
         self.attention_backend = attention_backend
         self.flash_attn_func = flash_attn_func
+        self.flash_attn_varlen_func = flash_attn_varlen_func
         self.d_out = d_out
         self.num_heads = num_heads
         self.head_dim = d_out // num_heads
@@ -103,7 +104,7 @@ class MultiHeadedAttention(torch.nn.Module):
             torch.tril(torch.ones(context_len, context_len), diagonal=0)
         )
     
-    def forward(self, x, attention_mask=None, document_ids=None):
+    def forward(self, x, attention_mask=None, document_ids=None, seq_meta=None):
         b, num_tokens, d_in = x.shape
         keys = self.W_key(x)
         queries = self.W_query(x)
@@ -115,21 +116,26 @@ class MultiHeadedAttention(torch.nn.Module):
 
         if num_tokens > self.mask.size(0):
             raise ValueError("Input sequence exceeds the attention context length")
-        valid_keys = None
-        if attention_mask is not None:
-            if attention_mask.shape != (b, num_tokens):
-                raise ValueError("attention_mask must have shape [batch, tokens]")
-            valid_keys = attention_mask.to(device=x.device, dtype=torch.bool)
-
-        if document_ids is not None:
-            if document_ids.shape != (b, num_tokens):
-                raise ValueError("document_ids must have shape [batch, tokens]")
-            document_ids = document_ids.to(x.device)
+        if seq_meta is not None:
+            valid_keys = seq_meta.attention_mask
+            document_ids = seq_meta.document_ids
+        else:
+            valid_keys = None
+            if attention_mask is not None:
+                if attention_mask.shape != (b, num_tokens):
+                    raise ValueError("attention_mask must have shape [batch, tokens]")
+                valid_keys = attention_mask.to(device=x.device, dtype=torch.bool)
+            if document_ids is not None:
+                if document_ids.shape != (b, num_tokens):
+                    raise ValueError("document_ids must have shape [batch, tokens]")
+                document_ids = document_ids.to(x.device)
         dropout_p = self.dropout.p if self.training else 0.0
         if self.attention_backend == "fa4":
             if queries.device.type != "cuda" or queries.dtype not in (torch.float16, torch.bfloat16):
                 raise ValueError("FA4 requires CUDA and FP16/BF16 queries; use BF16 autocast")
-            context_vec = self._fa4_attention(queries, keys, values, valid_keys, dropout_p, document_ids)
+            context_vec = self._fa4_attention(
+                queries, keys, values, valid_keys, dropout_p, document_ids, seq_meta=seq_meta
+            )
         else:
             allowed = None
             if valid_keys is not None or document_ids is not None:
@@ -152,10 +158,49 @@ class MultiHeadedAttention(torch.nn.Module):
         context_vec = self.out_proj(context_vec)
         return context_vec
 
-    def _fa4_attention(self, queries, keys, values, valid_keys, dropout_p, document_ids=None):
+    def _fa4_attention(self, queries, keys, values, valid_keys, dropout_p, document_ids=None, seq_meta=None):
         if document_ids is not None:
-            # Use the existing dense kernel separately for each visible document.
-            # Never send a packed row containing multiple documents to that kernel.
+            # Fast path: single batched varlen FA4 call using hoisted cu_seqlens.
+            if callable(self.flash_attn_varlen_func):
+                if seq_meta is None or seq_meta.cu_seqlens is None:
+                    from .packed_metadata import build_packed_metadata
+                    seq_meta = build_packed_metadata(
+                        queries[:, :, 0, 0], attention_mask=valid_keys, document_ids=document_ids,
+                    )
+                bsz, num_tokens, n_heads, head_dim = queries.shape
+                q_flat = queries.contiguous().view(bsz * num_tokens, n_heads, head_dim)
+                k_flat = keys.contiguous().view(bsz * num_tokens, n_heads, head_dim)
+                v_flat = values.contiguous().view(bsz * num_tokens, n_heads, head_dim)
+                if seq_meta.valid_indices is not None:
+                    idx = seq_meta.valid_indices
+                    q_in = q_flat.index_select(0, idx)
+                    k_in = k_flat.index_select(0, idx)
+                    v_in = v_flat.index_select(0, idx)
+                else:
+                    q_in, k_in, v_in = q_flat, k_flat, v_flat
+                kwargs = {}
+                if dropout_p > 0:
+                    kwargs["dropout_seed"] = torch.randint(
+                        0, torch.iinfo(torch.int64).max, (1,),
+                        dtype=torch.int64, device="cpu",
+                    ).item()
+                out_flat, _ = self.flash_attn_varlen_func(
+                    q_in, k_in, v_in,
+                    cu_seqlens_q=seq_meta.cu_seqlens,
+                    cu_seqlens_k=seq_meta.cu_seqlens,
+                    max_seqlen_q=seq_meta.max_seqlen,
+                    max_seqlen_k=seq_meta.max_seqlen,
+                    causal=True,
+                    dropout_p=dropout_p,
+                    **kwargs,
+                )
+                if seq_meta.valid_indices is not None:
+                    out = torch.zeros_like(q_flat)
+                    out.index_copy_(0, seq_meta.valid_indices, out_flat)
+                    return out.view(bsz, num_tokens, n_heads, head_dim)
+                return out_flat.view(bsz, num_tokens, n_heads, head_dim)
+
+            # Legacy dense-only fallback when no varlen kernel is provided.
             outputs = []
             for row in range(queries.size(0)):
                 valid = (valid_keys[row] if valid_keys is not None else

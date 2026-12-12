@@ -521,10 +521,11 @@ def _(
 ):
     _cfg = run_plan["config"]
     _kernel = fa4.flash_attn_func
+    _varlen_kernel = getattr(fa4, "flash_attn_varlen_func", None)
     if run_plan["model_path"] is None:
         model = Decoder(**{key: _cfg[key] for key in (
             "n_layers", "n_heads", "emb_dim", "context_length", "vocab_size", "attention_backend")},
-            flash_attn_func=_kernel, seed=42)
+            flash_attn_func=_kernel, flash_attn_varlen_func=_varlen_kernel, seed=42)
     else:
         # A tiny placeholder avoids allocating the full model twice on the GPU.
         # resume() loads the saved architecture and weights.
@@ -572,7 +573,8 @@ def _(
                 _resume_path, train_loader, val_loader,
                 max_tokens=_continuation['max_tokens'] or None,
                 max_updates=_continuation['max_updates'] or None,
-                new_data=run_plan["new_data"], flash_attn_func=_kernel, bpb_eval=_bpb,
+                new_data=run_plan["new_data"], flash_attn_func=_kernel,
+                flash_attn_varlen_func=_varlen_kernel, bpb_eval=_bpb,
                 on_evaluation=_checkpointer, checkpoint_lr_milestones=_policy["lr_milestones"],
                 **({} if run_plan["new_data"] else {"num_epochs": run_plan["resume_epoch_target"]}))
         else:

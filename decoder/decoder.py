@@ -12,7 +12,7 @@ from .checkpoint import (cpu_snapshot, atomic_save, rng_state, restore_rng_state
 
 class Decoder():
     def __init__(self, n_layers=12, emb_dim = 768, n_heads=12, context_length = 256, seed=123,
-                 attention_backend="sdpa", flash_attn_func=None, vocab_size = 50257):
+                 attention_backend="sdpa", flash_attn_func=None, flash_attn_varlen_func=None, vocab_size = 50257):
         self.seed = seed
 
         self.GPT_CONFIG = {
@@ -24,7 +24,8 @@ class Decoder():
             "drop_rate": 0.1,
             "qkv_bias": True,
             "attention_backend": attention_backend,
-            "flash_attn_func": flash_attn_func
+            "flash_attn_func": flash_attn_func,
+            "flash_attn_varlen_func": flash_attn_varlen_func,
         }
 
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.mps.is_available() else 'cpu')
@@ -158,7 +159,7 @@ class Decoder():
             self.training_results = self.training_state.get('evaluation_results', self.training_results)
 
     def resume(self, checkpoint_path, train_loader, val_loader, *, num_epochs=None,
-               flash_attn_func=None, expected_metadata=None, max_updates=None, max_tokens=None,
+               flash_attn_func=None, flash_attn_varlen_func=None, expected_metadata=None, max_updates=None, max_tokens=None,
                new_data=False, bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
         """Continue a full checkpoint, or retained state when checkpoint_path=None.
 
@@ -261,9 +262,11 @@ class Decoder():
                 raise ValueError('Resume currently requires the same device type as the saved run')
             cfg = dict(payload['model_config'])
             kernel = flash_attn_func or self.GPT_CONFIG.get('flash_attn_func')
+            varlen_kernel = flash_attn_varlen_func or self.GPT_CONFIG.get('flash_attn_varlen_func')
             cfg['flash_attn_func'] = kernel if cfg.get('attention_backend', 'sdpa') == 'fa4' else None
-            if cfg.get('attention_backend') == 'fa4' and not callable(kernel):
-                raise ValueError('Supply the compatible flash_attn_func for this FA4 checkpoint')
+            cfg['flash_attn_varlen_func'] = varlen_kernel if cfg.get('attention_backend', 'sdpa') == 'fa4' else None
+            if cfg.get('attention_backend') == 'fa4' and not (callable(kernel) or callable(varlen_kernel)):
+                raise ValueError('Supply the compatible flash_attn_func / flash_attn_varlen_func for this FA4 checkpoint')
             # CPU preflight leaves the current model untouched on bad files.
             before_rng = rng_state(self.device)
             try:
@@ -456,7 +459,7 @@ class Decoder():
             format='llm_by_scratch.training_checkpoint', format_version=1,
             model_state_dict=self.decoder_model.state_dict(),
             model_config={key: value for key, value in self.GPT_CONFIG.items()
-                          if key != 'flash_attn_func'},
+                          if key not in ('flash_attn_func', 'flash_attn_varlen_func')},
             attention_kernel=(dict(module=getattr(kernel, '__module__', None),
                                    name=getattr(kernel, '__qualname__', None)) if kernel else None),
             optimizer_state_dict=self.optimizer.state_dict(),

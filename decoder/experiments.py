@@ -212,14 +212,16 @@ def evaluation_loader(raw, reference_recipe, tokenizer, cache_root):
                       collate_fn=CausalLMCollator(reference_recipe['packing']['context_length'], tokenizer.eot_token))
 
 
-def model_for_evaluation(path, flash_attn_func=None):
+def model_for_evaluation(path, flash_attn_func=None, flash_attn_varlen_func=None):
     payload = torch.load(path, map_location='cpu', weights_only=True)
     decoder = Decoder.__new__(Decoder)
     decoder.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     decoder.seed = payload['seed']
     decoder.GPT_CONFIG = dict(payload['model_config'])
-    decoder.GPT_CONFIG['flash_attn_func'] = flash_attn_func if decoder.GPT_CONFIG.get('attention_backend') == 'fa4' else None
-    if decoder.GPT_CONFIG.get('attention_backend') == 'fa4' and flash_attn_func is None:
+    is_fa4 = decoder.GPT_CONFIG.get('attention_backend') == 'fa4'
+    decoder.GPT_CONFIG['flash_attn_func'] = flash_attn_func if is_fa4 else None
+    decoder.GPT_CONFIG['flash_attn_varlen_func'] = flash_attn_varlen_func if is_fa4 else None
+    if is_fa4 and not (callable(flash_attn_func) or callable(flash_attn_varlen_func)):
         raise ValueError('Provide FA4 for this checkpoint')
     decoder.decoder_model = GPTModel(decoder.GPT_CONFIG)
     decoder.decoder_model.load_state_dict(payload['model_state_dict'])
@@ -243,6 +245,7 @@ def release_model(decoder):
 
 def run_experiments(*, baseline_path, parents, variants, output_directory, run_id,
                     cache_root, flash_attn_func, baseline_reference, evaluation_rows=1000,
+                    flash_attn_varlen_func=None,
                     evaluation_batch_size=4, additional_updates=0, strict_token_budget=True,
                     every_evals=100, api=None, repo_id=None, code_revision=None,
                     legacy_recipe=None):
@@ -310,7 +313,7 @@ def run_experiments(*, baseline_path, parents, variants, output_directory, run_i
         temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
         temporary.replace(output / 'comparison.json')
 
-    model = model_for_evaluation(baseline_path, flash_attn_func)
+    model = model_for_evaluation(baseline_path, flash_attn_func, flash_attn_varlen_func)
     try:
         metrics = evaluate_split(model, loader, evaluation_data[spec['text_column']], tokenizer)
         report['baseline_metrics'] = numbers(metrics)
@@ -356,7 +359,9 @@ def run_experiments(*, baseline_path, parents, variants, output_directory, run_i
                                     overrides=variant.get('overrides', {}), lineage=lineage)
                     model = Decoder(n_layers=1, n_heads=1, emb_dim=8, context_length=2, vocab_size=4)
                     model.resume(temporary, train, validation,
-                        flash_attn_func=flash_attn_func, num_epochs=summary['epoch'] + 1,
+                        flash_attn_func=flash_attn_func,
+                        flash_attn_varlen_func=flash_attn_varlen_func,
+                        num_epochs=summary['epoch'] + 1,
                         max_updates=target - summary['updates'], on_evaluation=writer,
                         checkpoint_lr_milestones=True,
                         bpb_eval=(raw_val[:64][branch_recipe['validation']['text_column']], branch_tokenizer))
