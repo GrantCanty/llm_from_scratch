@@ -485,6 +485,7 @@ def _(
                     })
                 _tok_rates = [row["tokens_per_second"] for row in _model.training_history if row.get("tokens_per_second")]
                 _clips = [row["clip_factor"] for row in _model.training_history if row.get("clip_factor") is not None]
+                _tcfg = _model.training_config or {}
                 _run_record = {
                     "run_index": _r,
                     "status": "diverged" if _diverged else "complete",
@@ -495,6 +496,8 @@ def _(
                     "scored_tokens": int(_model.training_state.get("scored_tokens", 0)),
                     "updates": int(_model.training_state.get("updates", 0)),
                     "mean_tokens_per_second": (sum(_tok_rates) / len(_tok_rates)) if _tok_rates else None,
+                    "adaptive_clip": bool(_tcfg.get("adaptive_clip", False)),
+                    "clip_multiplier": (float(_tcfg["clip_multiplier"]) if _tcfg.get("clip_multiplier") is not None else None),
                     "min_clip_factor": min(_clips) if _clips else None,
                     "mean_clip_factor": (sum(_clips) / len(_clips)) if _clips else None,
                     "curve": _curve,
@@ -694,6 +697,11 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
             arr = np.array(vals, dtype=np.float64) * scale
             return f"{arr.mean():.{digits}f} ± {arr.std():.{digits}f}"
 
+        _adaptive_clips = [r["adaptive_clip"] for r in _complete if "adaptive_clip" in r]
+        _clip_mults = [r["clip_multiplier"] for r in _complete if r.get("clip_multiplier") is not None]
+        _adaptive_clip_val = (_adaptive_clips[0] if _adaptive_clips else _exp.get("params", {}).get("adaptive_clip"))
+        _clip_mult_val = (_clip_mults[0] if _clip_mults else _exp.get("params", {}).get("clip_multiplier"))
+
         _summary_rows.append({
             "name": _exp["name"],
             "parent": _parent_name or "(base)",
@@ -705,6 +713,8 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
             "final_val_bpb": _fmt(_final_bpbs, digits=4),
             "final_val_acc_pct": _fmt(_final_accs, scale=100.0, digits=2),
             "best_val_loss": _fmt(_best_losses, digits=4),
+            "adaptive_clip": _adaptive_clip_val,
+            "clip_multiplier": _clip_mult_val,
             "mean_clip": (round(float(np.mean(_mean_clips)), 3) if _mean_clips else None),
             "min_clip": (round(float(np.min(_min_clips)), 3) if _min_clips else None),
             "mean_tok_per_s": (round(float(np.mean(_rates)), 0) if _rates else None),
