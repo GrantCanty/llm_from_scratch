@@ -258,8 +258,7 @@ def _(mo, mode, selected_checkpoint):
             "clip_window": mo.ui.number(start=1, value=100, label="Clipping history window (fresh only)"),
             "clip_min_history": mo.ui.number(start=1, value=20, label="Clipping minimum history (fresh only)"),
             "update_norm_interval": mo.ui.number(start=0, value=100, label="Parameter/gradient diagnostics every N updates; 0 disables (fresh only)"),
-            "eval_tokens": mo.ui.number(start=0, value=1_000_000, label="Evaluate every N scored tokens; 0 uses eval_freq (fresh only)"),
-            "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates when eval_tokens=0 (fresh only)"),
+            "eval_tokens": mo.ui.number(start=0, value=1_000_000, label="Evaluate every N scored tokens; 0 disables periodic eval (fresh only)"),
             "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
             "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         }
@@ -338,7 +337,7 @@ def _(
                 "lr_decay", "min_lr_ratio", "drop_rate", "adaptive_clip", "clip_multiplier")
         }
         training_config.update({key: int(_settings[key]) for key in (
-            "accumulation_steps", "clip_window", "clip_min_history", "eval_freq", "eval_iter", "update_norm_interval")})
+            "accumulation_steps", "clip_window", "clip_min_history", "eval_iter", "update_norm_interval")})
         training_config.update(
             learning_rate=_settings["adamw_learning_rate"],
             optimizer_type="muon" if _settings["optimizer_mode"] == "Muon + AdamW" else "adamw",
