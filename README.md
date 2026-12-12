@@ -589,6 +589,26 @@ prefetch restoration are not yet supported: keep `num_workers=0`. Custom
 samplers other than this explicit supported class remain rejected on resume.
 
 
+## Bits per byte
+
+Use the same raw documents for each tokenizer. Pass a small, fixed validation
+subset as `bpb_eval=(val_data[:64]["text"], tokenizer)` to `model.train()`.
+Training prints `val_bpb` at the existing evaluation interval and records it in
+`model.training_history`. Pass the same pair to `model.resume()` to keep logging
+BPB. The evaluation documents and tokenizer are supplied by the caller.
+
+For a final score on held-out text:
+
+```python
+from llm_from_scratch.decoder.evaluation import evaluate_bpb
+
+test_bpb = evaluate_bpb(model.decoder_model, test_data["text"], tokenizer)
+```
+
+The scorer conditions the first text token on EOT and scores every text token
+once using overlapping context windows. It divides the total loss in bits by
+the number of original UTF-8 bytes. Lower is better.
+
 ## Learning-rate decay
 
 Cosine decay is optional; `lr_decay='constant'` preserves existing training.
