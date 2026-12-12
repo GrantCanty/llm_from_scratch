@@ -205,48 +205,82 @@ def _(EXPERIMENTS, deepcopy):
 
 
 @app.cell
-def _(mo, resolved_experiments):
+def _(mo):
+    load_setup_path = mo.ui.text(
+        value="",
+        label="Load setup from previous grid_results.json (optional — pre-fills form below)",
+        full_width=True,
+    )
+    load_setup_path
+    return (load_setup_path,)
+
+
+@app.cell
+def _(Path, json, load_setup_path, mo, resolved_experiments):
+    _prev = {}
+    _status_msg = None
+    _src = load_setup_path.value.strip()
+    if _src:
+        _path = Path(_src).expanduser()
+        if not _path.is_file():
+            _status_msg = f"⚠️ File not found: `{_path}` — using defaults."
+        else:
+            with open(_path, "r", encoding="utf-8") as _f:
+                _payload = json.load(_f)
+            if "form_settings" in _payload:
+                _prev = _payload["form_settings"]
+                _status_msg = (
+                    f"Loaded setup from `{_path}` (grid_id: `{_payload.get('grid_id', 'unknown')}`). "
+                    "`resume_grid_dir` left blank so this starts a new grid run."
+                )
+            else:
+                _status_msg = f"⚠️ `{_path}` has no `form_settings` field (created before snapshot support) — using defaults."
+
+    def _get(key, default):
+        return _prev.get(key, default)
+
     _names = ", ".join(
         f"`{e['name']}`" + (f" (child of `{e['parent']}`)" if e["parent"] else " (base)")
         for e in resolved_experiments
     )
     settings = mo.ui.dictionary({
-        "runs_per_config": mo.ui.number(start=1, value=4, label="Sequential row-chunk runs per config"),
-        "rows_per_run": mo.ui.number(start=1, value=75_000, label="Training rows per run chunk"),
-        "start_row": mo.ui.number(start=0, value=0, label="Starting source row offset"),
+        "runs_per_config": mo.ui.number(start=1, value=_get("runs_per_config", 4), label="Sequential row-chunk runs per config"),
+        "rows_per_run": mo.ui.number(start=1, value=_get("rows_per_run", 75_000), label="Training rows per run chunk"),
+        "start_row": mo.ui.number(start=0, value=_get("start_row", 0), label="Starting source row offset"),
         "max_tokens_per_run": mo.ui.number(
-            start=0, value=0,
+            start=0, value=_get("max_tokens_per_run", 0),
             label="Optional exact token cap per run (0 = full chunk); overshoot rows_per_run for cooldown tests",
         ),
-        "validation_rows": mo.ui.number(start=1, value=5_000, label="Validation rows (shared across all runs)"),
-        "tokenizer": mo.ui.dropdown(options=["gpt2", "byte-utf8"], value="gpt2", label="Tokenizer"),
-        "attention_backend": mo.ui.dropdown(options=["flex", "sdpa", "fa4"], value="flex", label="Attention backend"),
-        "context_length": mo.ui.number(start=8, value=1024, label="Context length"),
-        "emb_dim": mo.ui.number(start=16, value=768, label="Embedding dimension"),
-        "n_heads": mo.ui.number(start=1, value=12, label="Attention heads"),
-        "n_layers": mo.ui.number(start=1, value=14, label="Layers"),
-        "batch_size": mo.ui.number(start=1, value=64, label="Microbatch size"),
-        "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation steps"),
-        "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=0.1, label="Dropout"),
-        "eval_tokens": mo.ui.number(start=1, value=5_000_000, label="Evaluate every N scored tokens"),
-        "eval_iter": mo.ui.number(start=1, value=8, label="Batches per evaluation"),
-        "bpb_rows": mo.ui.number(start=1, value=64, label="Validation docs scored for val_bpb"),
-        "update_norm_interval": mo.ui.number(start=0, value=0, label="Gradient/update diagnostics interval (0 disables)"),
-        "seed": mo.ui.number(start=0, value=42, label="Base model seed"),
-        "increment_seed_per_chunk": mo.ui.checkbox(value=False, label="Use seed + chunk_index across runs"),
-        "prefetch_groups": mo.ui.number(start=0, value=2, label="Prefetched Parquet row groups"),
-        "save_individual_plots": mo.ui.checkbox(value=False, label="Keep per-run metrics.json files on disk"),
-        "cache_dir": mo.ui.text(value="/cache/llm_by_scratch", label="Persistent cache directory"),
-        "output_dir": mo.ui.text(value="/outputs/llm_by_scratch/grid_search", label="Grid search output directory"),
+        "validation_rows": mo.ui.number(start=1, value=_get("validation_rows", 5_000), label="Validation rows (shared across all runs)"),
+        "tokenizer": mo.ui.dropdown(options=["gpt2", "byte-utf8"], value=_get("tokenizer", "gpt2"), label="Tokenizer"),
+        "attention_backend": mo.ui.dropdown(options=["flex", "sdpa", "fa4"], value=_get("attention_backend", "flex"), label="Attention backend"),
+        "context_length": mo.ui.number(start=8, value=_get("context_length", 1024), label="Context length"),
+        "emb_dim": mo.ui.number(start=16, value=_get("emb_dim", 768), label="Embedding dimension"),
+        "n_heads": mo.ui.number(start=1, value=_get("n_heads", 12), label="Attention heads"),
+        "n_layers": mo.ui.number(start=1, value=_get("n_layers", 14), label="Layers"),
+        "batch_size": mo.ui.number(start=1, value=_get("batch_size", 64), label="Microbatch size"),
+        "accumulation_steps": mo.ui.number(start=1, value=_get("accumulation_steps", 1), label="Gradient accumulation steps"),
+        "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=_get("drop_rate", 0.1), label="Dropout"),
+        "eval_tokens": mo.ui.number(start=1, value=_get("eval_tokens", 5_000_000), label="Evaluate every N scored tokens"),
+        "eval_iter": mo.ui.number(start=1, value=_get("eval_iter", 8), label="Batches per evaluation"),
+        "bpb_rows": mo.ui.number(start=1, value=_get("bpb_rows", 64), label="Validation docs scored for val_bpb"),
+        "update_norm_interval": mo.ui.number(start=0, value=_get("update_norm_interval", 0), label="Gradient/update diagnostics interval (0 disables)"),
+        "seed": mo.ui.number(start=0, value=_get("seed", 42), label="Base model seed"),
+        "increment_seed_per_chunk": mo.ui.checkbox(value=_get("increment_seed_per_chunk", False), label="Use seed + chunk_index across runs"),
+        "prefetch_groups": mo.ui.number(start=0, value=_get("prefetch_groups", 2), label="Prefetched Parquet row groups"),
+        "save_individual_plots": mo.ui.checkbox(value=_get("save_individual_plots", False), label="Keep per-run metrics.json files on disk"),
+        "cache_dir": mo.ui.text(value=_get("cache_dir", "/cache/llm_by_scratch"), label="Persistent cache directory"),
+        "output_dir": mo.ui.text(value=_get("output_dir", "/outputs/llm_by_scratch/grid_search"), label="Grid search output directory"),
         "resume_grid_dir": mo.ui.text(value="", label="Resume existing grid directory (optional; skips completed/diverged runs)"),
-        "upload_to_hf": mo.ui.checkbox(value=True, label="Upload grid results and plots to Hugging Face"),
-        "upload_repo": mo.ui.text(value="cheoso/gpt_test", label="Hugging Face model repository"),
+        "upload_to_hf": mo.ui.checkbox(value=_get("upload_to_hf", True), label="Upload grid results and plots to Hugging Face"),
+        "upload_repo": mo.ui.text(value=_get("upload_repo", "cheoso/gpt_test"), label="Hugging Face model repository"),
     }).form(submit_button_label="Run grid search")
 
-    mo.vstack([
-        mo.md(f"**Loaded {len(resolved_experiments)} experiments:** {_names}"),
-        settings,
-    ])
+    _parts = [mo.md(f"**Loaded {len(resolved_experiments)} experiments:** {_names}")]
+    if _status_msg:
+        _parts.append(mo.md(_status_msg))
+    _parts.append(settings)
+    mo.vstack(_parts)
     return (settings,)
 
 
