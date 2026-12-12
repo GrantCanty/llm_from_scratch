@@ -48,7 +48,7 @@ class ExperimentTests(unittest.TestCase):
         model.GPT_CONFIG['vocab_size'] = 257
         model.reset_weights()
         model.checkpoint_metadata = self.recipe
-        model.train(train, val_loader, 1, eval_freq=100, eval_iter=1,
+        model.train(train, val_loader, 1, eval_iter=1,
             warmup_steps=1, lr_sustain_steps=1, lr_decay='cosine', decay_steps=4,
             checkpoint_lr_milestones=True,
             on_evaluation=AutomaticCheckpointer(self.root / 'original', run_id='original',

@@ -52,7 +52,7 @@ class SamplingTests(unittest.TestCase):
         return dict(num_epochs=2, optimizer_type=optimizer_type, drop_rate=.2,
                     accumulation_steps=2, warmup_tokens=70, adaptive_clip=True,
                     clip_window=3, clip_min_history=1, clip_multiplier=.7,
-                    eval_freq=1, eval_iter=2, update_norm_interval=1)
+                    eval_tokens=1, eval_iter=2, update_norm_interval=1)
 
     def test_requested_indices_are_not_committed_until_success(self):
         sampler = ResumableBatchSampler(list(range(10)), 2, shuffle=False)

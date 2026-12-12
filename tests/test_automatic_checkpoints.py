@@ -77,7 +77,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
         return train, val
 
     def options(self):
-        return dict(num_epochs=1, eval_freq=4, eval_iter=1, drop_rate=.2,
+        return dict(num_epochs=1, eval_tokens=15, eval_iter=1, drop_rate=.2,
                     warmup_steps=2, lr_sustain_steps=3, lr_decay='cosine', decay_steps=9)
 
     def test_first_and_last_peak_saved_exactly_and_duplicate_evaluation_is_reused(self):
@@ -134,7 +134,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             model = self.make_decoder()
             options = dict(num_epochs=1, warmup_tokens=4, lr_sustain_tokens=5,
-                           lr_decay='cosine', decay_tokens=18, eval_freq=100, eval_iter=1)
+                           lr_decay='cosine', decay_tokens=18, eval_iter=1)
             model.train(*self.loaders([3, 3, 2, 3, 3]), **options,
                         on_evaluation=AutomaticCheckpointer(directory, run_id='run', every_evals=0),
                         checkpoint_lr_milestones=True)
@@ -147,7 +147,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             writer = AutomaticCheckpointer(directory, run_id='run', every_evals=2, keep_recovery=1)
             model = self.make_decoder()
-            options = self.options() | {'eval_freq': 1}
+            options = self.options() | {'eval_tokens': 1}
             model.train(*self.loaders(), **options, max_updates=4,
                         on_evaluation=writer, checkpoint_lr_milestones=True)
             middle = model.save_checkpoint(Path(directory) / 'middle')
@@ -167,7 +167,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
             writer = AutomaticCheckpointer(directory, run_id='timestamp', every_evals=1,
                                            api=api, repo_id='owner/model')
             model = self.make_decoder()
-            model.train(*self.loaders(), 1, max_updates=1, on_evaluation=writer)
+            model.train(*self.loaders(), 1, max_updates=1, eval_tokens=1, on_evaluation=writer)
             writer.flush_uploads(model, wait=True)
             self.assertTrue(list((Path(directory)/'checkpoints').glob('*/model.pth')))
             self.assertEqual(len(model.training_state['automatic_checkpointing']['pending_uploads']), 1)
@@ -192,7 +192,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
     def test_enabling_milestones_on_manual_peak_checkpoint_saves_before_next_update(self):
         with tempfile.TemporaryDirectory() as directory:
             paused = self.make_decoder()
-            options = self.options() | {'eval_freq': 100}
+            options = self.options() | {'eval_tokens': None}
             paused.train(*self.loaders(), **options, max_updates=5)
             checkpoint = paused.save_checkpoint(Path(directory) / 'manual')
             restored = self.make_decoder()
@@ -223,7 +223,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
             baseline = self.make_decoder()
             writer = AutomaticCheckpointer(directory, run_id='run', every_evals=0)
             baseline.train(*self.loaders(counts), num_epochs=1, warmup_steps=1,
-                lr_sustain_steps=1, lr_decay='cosine', decay_steps=5, eval_freq=100, eval_iter=1,
+                lr_sustain_steps=1, lr_decay='cosine', decay_steps=5, eval_iter=1,
                 accumulation_steps=2, on_evaluation=writer, checkpoint_lr_milestones=True)
             last = next((Path(directory)/'checkpoints').glob('last_peak*/model.pth'))
             state = torch.load(last, weights_only=True)['training_state']
@@ -257,7 +257,7 @@ class AutomaticCheckpointTests(unittest.TestCase):
                 keep_recovery=1, api=api, repo_id='owner/model')
             model = self.make_decoder()
             try:
-                model.train(*self.loaders(), 1, max_updates=4, eval_freq=1, on_evaluation=writer)
+                model.train(*self.loaders(), 1, max_updates=4, eval_tokens=1, on_evaluation=writer)
                 self.assertTrue(started.wait(1))
                 self.assertEqual(model.training_state['updates'], 4)
                 # The first upload is still blocked, but all four updates and

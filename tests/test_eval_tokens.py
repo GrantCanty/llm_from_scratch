@@ -29,7 +29,7 @@ class TestEvalTokens(unittest.TestCase):
         for bs in (1, 2):
             train, val = _make_loaders(bs, num_examples=20)
             d = Decoder(n_layers=1, n_heads=2, emb_dim=8, context_length=8, vocab_size=16, seed=42)
-            out = d.train(train, val, num_epochs=1, eval_freq=999, eval_iter=1,
+            out = d.train(train, val, num_epochs=1, eval_iter=1,
                           eval_tokens=32, learning_rate=1e-3, warmup_steps=0, adaptive_clip=False)
             results[bs] = out[6]  # track_tokens_seen
 
@@ -41,7 +41,7 @@ class TestEvalTokens(unittest.TestCase):
         train_full, val_full = _make_loaders(1, num_examples=16)
         d_full = Decoder(n_layers=1, n_heads=2, emb_dim=8, context_length=8, vocab_size=16, seed=42)
         expected_tokens = d_full.train(
-            train_full, val_full, num_epochs=1, eval_freq=999, eval_iter=1,
+            train_full, val_full, num_epochs=1, eval_iter=1,
             eval_tokens=32, learning_rate=1e-3, warmup_steps=0, adaptive_clip=False,
         )[6]
 
@@ -49,7 +49,7 @@ class TestEvalTokens(unittest.TestCase):
             ckpt = Path(tmp) / 'ckpt.pth'
             train1, val1 = _make_loaders(1, num_examples=16)
             d1 = Decoder(n_layers=1, n_heads=2, emb_dim=8, context_length=8, vocab_size=16, seed=42)
-            d1.train(train1, val1, num_epochs=1, max_updates=6, eval_freq=999, eval_iter=1,
+            d1.train(train1, val1, num_epochs=1, max_updates=6, eval_iter=1,
                      eval_tokens=32, learning_rate=1e-3, warmup_steps=0, adaptive_clip=False)
             d1.save_checkpoint(str(ckpt))
             self.assertEqual(d1.training_state['eval_tokens'], 32)
@@ -66,7 +66,7 @@ class TestEvalTokens(unittest.TestCase):
         for bad in (0, -10, True):
             d = Decoder(n_layers=1, n_heads=2, emb_dim=8, context_length=8, vocab_size=16, seed=42)
             with self.assertRaisesRegex(ValueError, 'eval_tokens'):
-                d.train(train, val, num_epochs=1, eval_freq=1, eval_iter=1,
+                d.train(train, val, num_epochs=1, eval_iter=1,
                         eval_tokens=bad, learning_rate=1e-3, warmup_steps=0)
 
 

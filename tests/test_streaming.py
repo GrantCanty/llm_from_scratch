@@ -200,7 +200,7 @@ class TestShuffledRowGroupLoader(unittest.TestCase):
         ckpt_path = self.root / 'stream_ckpt.pth'
         train1 = self._make_loader(batch_size=2, seed=99, prefetch_groups=1)
         d1 = Decoder(n_layers=1, n_heads=2, emb_dim=8, context_length=16, vocab_size=257, seed=123)
-        d1.train(train1, val_loader, num_epochs=1, max_updates=2, eval_freq=10, eval_iter=1,
+        d1.train(train1, val_loader, num_epochs=1, max_updates=2, eval_iter=1,
                  learning_rate=1e-3, warmup_steps=0, adaptive_clip=False)
         d1.save_checkpoint(str(ckpt_path))
         train1.close()

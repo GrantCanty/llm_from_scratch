@@ -99,7 +99,7 @@ class FeedForward(torch.nn.Module):
         return self.layers(x)
     
 
-def train_model_simple_function(model, train_loader, val_loader, optimizer, device, num_epochs, eval_freq, eval_iter,
+def train_model_simple_function(model, train_loader, val_loader, optimizer, device, num_epochs, eval_iter,
                                 *, warmup_steps=0, warmup_tokens=0, update_history=None, update_norm_interval=100,
                                 accumulation_steps=1, adaptive_clip=False, clip_window=100,
                                 clip_multiplier=3., clip_min_history=20, training_state=None,
@@ -262,7 +262,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
             lr_summary = ', '.join(
                 f"{group.get('optimizer_name', type(optimizer).__name__)}[{index}]={group['lr']:.3g}"
                 for index, group in enumerate(optimizer.param_groups))
-            print(f'epoch {epoch+1} (step {global_step:06d} - tokens seen {tokens_seen})\ntrain_loss: {train_loss:.3f} val_loss: {val_loss:.3f} val_perplexity: {val_perplexity:.2f} val_accuracy: {val_accuracy:.2%} grad_norm: {observed_norm:.2f} clip_factor: {observed_clip:.3f} lr: {lr_summary}')
+            eval_number = (training_state['evaluation_count'] + 1) if training_state is not None else len(train_losses)
+            print(f'epoch {epoch+1} (eval {eval_number} | step {global_step:06d} - tokens seen {tokens_seen})\ntrain_loss: {train_loss:.3f} val_loss: {val_loss:.3f} val_perplexity: {val_perplexity:.2f} val_accuracy: {val_accuracy:.2%} grad_norm: {observed_norm:.2f} clip_factor: {observed_clip:.3f} lr: {lr_summary}')
             memory = (f'{allocated / 2**30:.2f} GiB allocated, '
                       f'{reserved / 2**30:.2f} GiB reserved'
                       if allocated is not None else 'N/A (non-CUDA)')
@@ -444,7 +445,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                         training_state['eval_tokens'] = eval_tokens
                         training_state['next_eval_tokens'] = next_eval_tokens
                 else:
-                    should_eval = (global_step % eval_freq == 0) or bool(reasons)
+                    should_eval = bool(reasons)
                 if should_eval:
                     run_evaluation(reasons[:1])
                     for reason in reasons[1:]:

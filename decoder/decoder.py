@@ -53,7 +53,7 @@ class Decoder():
         return model.generate_and_print_sample(self.decoder_model, tokenizer, self.device, text, max_tokens, top_k, temperature)
 
 
-    def train(self, train_loader, val_loader, num_epochs=10, eval_freq=5, eval_iter=1, drop_rate=0.1, learning_rate=0.0004,
+    def train(self, train_loader, val_loader, num_epochs=10, eval_iter=1, drop_rate=0.1, learning_rate=0.0004,
               *, warmup_steps=0, warmup_tokens=0, update_norm_interval=100,
               optimizer_type='adamw', weight_decay=.1, adamw_betas=(.9, .999),
               muon_learning_rate=None, muon_weight_decay=.1, muon_momentum=.95,
@@ -117,7 +117,7 @@ class Decoder():
         self.training_state = {}
         self.training_results = None
         self.training_config = dict(
-            num_epochs=num_epochs, eval_freq=eval_freq, eval_iter=eval_iter, eval_tokens=eval_tokens,
+            num_epochs=num_epochs, eval_iter=eval_iter, eval_tokens=eval_tokens,
             drop_rate=drop_rate, learning_rate=learning_rate, optimizer_type=optimizer_type,
             weight_decay=weight_decay, adamw_betas=adamw_betas,
             muon_learning_rate=muon_learning_rate, muon_weight_decay=muon_weight_decay,
@@ -131,7 +131,7 @@ class Decoder():
             clip_multiplier=clip_multiplier, clip_min_history=clip_min_history)
         self.training_memory = {'before': self.memory_report()}
         try:
-            self.training_results = model.train_model_simple_function(self.decoder_model, train_loader, val_loader, optimizer, self.device, num_epochs=num_epochs, eval_freq=eval_freq, eval_iter=eval_iter,
+            self.training_results = model.train_model_simple_function(self.decoder_model, train_loader, val_loader, optimizer, self.device, num_epochs=num_epochs, eval_iter=eval_iter,
                                                      warmup_steps=warmup_steps, warmup_tokens=warmup_tokens,
                                                      update_history=self.training_history,
                                                      update_norm_interval=update_norm_interval,
@@ -321,7 +321,7 @@ class Decoder():
         try:
             self.training_results = model.train_model_simple_function(
                 self.decoder_model, train_loader, val_loader, self.optimizer, self.device,
-                num_epochs=target, eval_freq=config['eval_freq'], eval_iter=config['eval_iter'],
+                num_epochs=target, eval_iter=config['eval_iter'],
                 warmup_steps=config['warmup_steps'], warmup_tokens=config['warmup_tokens'],
                 update_history=self.training_history, update_norm_interval=config['update_norm_interval'],
                 accumulation_steps=config['accumulation_steps'], adaptive_clip=config['adaptive_clip'],

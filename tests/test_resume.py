@@ -38,7 +38,7 @@ class ResumeTests(unittest.TestCase):
         return dict(num_epochs=2, optimizer_type=kind, drop_rate=.2,
                     accumulation_steps=2, warmup_tokens=50, adaptive_clip=True,
                     clip_window=3, clip_min_history=1, clip_multiplier=.7,
-                    eval_freq=1, eval_iter=2, update_norm_interval=1)
+                    eval_tokens=1, eval_iter=2, update_norm_interval=1)
 
     def assert_equivalent(self, expected, actual):
         for name, value in expected.decoder_model.state_dict().items():

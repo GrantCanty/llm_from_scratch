@@ -94,7 +94,7 @@ class DecayResumeTests(unittest.TestCase):
                            muon_learning_rate=.002, drop_rate=.2, accumulation_steps=2,
                            warmup_tokens=2, lr_sustain_tokens=4,
                            lr_decay='cosine', decay_tokens=12,
-                           min_lr_ratio=.1, eval_freq=1, eval_iter=1,
+                           min_lr_ratio=.1, eval_tokens=1, eval_iter=1,
                            adaptive_clip=True, clip_min_history=1, clip_window=3)
             baseline = self.make_decoder()
             baseline.train(*self.loaders(), **options)
