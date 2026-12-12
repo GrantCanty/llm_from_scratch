@@ -1,5 +1,22 @@
 import torch
 
+_COMPILED_FLEX_ATTENTION = None
+
+
+def _get_flex_attention(device_type):
+    global _COMPILED_FLEX_ATTENTION
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyTorch flex_attention requires torch.nn.attention.flex_attention (PyTorch >= 2.5)"
+        ) from exc
+    if device_type == "cuda":
+        if _COMPILED_FLEX_ATTENTION is None:
+            _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=True)
+        return _COMPILED_FLEX_ATTENTION, create_block_mask
+    return flex_attention, create_block_mask
+
 class SelfAttentionV1(torch.nn.Module):
     def __init__(self, d_in, d_out):
         super().__init__()
@@ -84,8 +101,8 @@ class MultiHeadedAttention(torch.nn.Module):
         super().__init__()
         assert d_out % num_heads == 0, "d_out must be divisible by num_heads"
 
-        if attention_backend not in ("sdpa", "fa4"):
-            raise ValueError("attention_backend must be 'sdpa' or 'fa4'")
+        if attention_backend not in ("sdpa", "fa4", "flex"):
+            raise ValueError("attention_backend must be 'sdpa', 'fa4', or 'flex'")
         if attention_backend == "fa4" and not (callable(flash_attn_func) or callable(flash_attn_varlen_func)):
             raise ValueError("Pass flash_attn_func or flash_attn_varlen_func for the fa4 backend")
         self.attention_backend = attention_backend
@@ -135,6 +152,10 @@ class MultiHeadedAttention(torch.nn.Module):
                 raise ValueError("FA4 requires CUDA and FP16/BF16 queries; use BF16 autocast")
             context_vec = self._fa4_attention(
                 queries, keys, values, valid_keys, dropout_p, document_ids, seq_meta=seq_meta
+            )
+        elif self.attention_backend == "flex":
+            context_vec = self._flex_attention(
+                queries, keys, values, valid_keys, document_ids, seq_meta=seq_meta
             )
         else:
             allowed = None
@@ -236,3 +257,46 @@ class MultiHeadedAttention(torch.nn.Module):
             causal=True, dropout_p=dropout_p, **kwargs,
         )
         return output
+
+    def _flex_attention(self, queries, keys, values, valid_keys, document_ids=None, seq_meta=None):
+        flex_fn, create_block_mask = _get_flex_attention(queries.device.type)
+        bsz, num_tokens, _, _ = queries.shape
+        block_mask = seq_meta.block_mask if seq_meta is not None else None
+        if block_mask is None:
+            if document_ids is not None:
+                effective_doc_ids = (
+                    document_ids.masked_fill(~valid_keys, -1)
+                    if valid_keys is not None else document_ids
+                )
+
+                def doc_causal(b, h, q_idx, kv_idx):
+                    return (q_idx >= kv_idx) & (effective_doc_ids[b, q_idx] == effective_doc_ids[b, kv_idx])
+
+                block_mask = create_block_mask(
+                    doc_causal, B=bsz, H=None, Q_LEN=num_tokens, KV_LEN=num_tokens,
+                    device=queries.device,
+                )
+            else:
+                if valid_keys is not None:
+                    right_padded = valid_keys[:, 0].all() & ~(~valid_keys[:, :-1] & valid_keys[:, 1:]).any()
+                    if not right_padded:
+                        raise ValueError("FlexAttention supports only nonempty, right-padded masks here")
+
+                def causal_only(b, h, q_idx, kv_idx):
+                    return q_idx >= kv_idx
+
+                block_mask = create_block_mask(
+                    causal_only, B=None, H=None, Q_LEN=num_tokens, KV_LEN=num_tokens,
+                    device=queries.device,
+                )
+            if seq_meta is not None:
+                seq_meta.block_mask = block_mask
+        out = flex_fn(
+            queries.transpose(1, 2), keys.transpose(1, 2), values.transpose(1, 2),
+            block_mask=block_mask,
+        ).transpose(1, 2)
+        if valid_keys is not None and document_ids is not None and (
+            seq_meta is None or seq_meta.valid_indices is not None
+        ):
+            out = out.masked_fill(~valid_keys[:, :, None, None], 0)
+        return out

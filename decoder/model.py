@@ -36,6 +36,9 @@ class GPTModel(torch.nn.Module):
                 raise ValueError("The fa4 backend requires a CUDA device")
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 return self._forward(in_idx, attention_mask, document_ids, position_ids)
+        if self.attention_backend == "flex" and in_idx.device.type == "cuda":
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                return self._forward(in_idx, attention_mask, document_ids, position_ids)
         return self._forward(in_idx, attention_mask, document_ids, position_ids)
 
     def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None):

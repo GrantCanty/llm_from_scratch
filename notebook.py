@@ -327,7 +327,7 @@ def _(
         }
         model_config = {key: int(_settings[key]) for key in
                         ("context_length", "emb_dim", "n_heads", "n_layers")}
-        model_config.update(attention_backend="fa4", vocab_size=257 if _byte else 50257)
+        model_config.update(attention_backend="flex", vocab_size=257 if _byte else 50257)
         _cosine = _settings["lr_decay"] == "cosine"
         _warmup = int(_settings["warmup_tokens"])
         _sustain = int(_settings["sustain_tokens"]) if _cosine else 0
@@ -510,7 +510,7 @@ def _(mo, run_plan, train_loader):
 
 @app.cell
 def _(install_fa4, run_plan):
-    fa4 = install_fa4()
+    fa4 = install_fa4() if run_plan["config"].get("attention_backend") == "fa4" else None
     return (fa4,)
 
 
@@ -520,8 +520,8 @@ def _(
     mo, recipe, run_plan, tokenizer, train_loader, val_data, val_loader, write_run_metrics,
 ):
     _cfg = run_plan["config"]
-    _kernel = fa4.flash_attn_func
-    _varlen_kernel = getattr(fa4, "flash_attn_varlen_func", None)
+    _kernel = fa4.flash_attn_func if fa4 is not None else None
+    _varlen_kernel = getattr(fa4, "flash_attn_varlen_func", None) if fa4 is not None else None
     if run_plan["model_path"] is None:
         model = Decoder(**{key: _cfg[key] for key in (
             "n_layers", "n_heads", "emb_dim", "context_length", "vocab_size", "attention_backend")},

@@ -5,7 +5,7 @@ Used by varlen FlashAttention (cu_seqlens/max_seqlen), Flash Linear Attention
 attention layers without recomputing boundaries inside every transformer block.
 """
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -20,6 +20,7 @@ class PackedMetadata:
     max_seqlen: Optional[int] = None
     valid_indices: Optional[torch.Tensor] = None
     num_valid_tokens: Optional[int] = None
+    block_mask: Optional[Any] = None
 
 
 def build_packed_metadata(
@@ -78,12 +79,21 @@ def build_packed_metadata(
             flat_valid = valid.flatten()
             valid_indices = torch.nonzero(flat_valid, as_tuple=False).flatten()
             num_valid_tokens = int(valid_indices.numel())
-            valid_starts = (starts & valid).flatten()[valid_indices]
-            start_positions = torch.nonzero(valid_starts, as_tuple=False).flatten()
-            cu_seqlens = torch.cat([
-                start_positions,
-                torch.tensor([num_valid_tokens], device=device, dtype=start_positions.dtype),
-            ]).to(torch.int32)
+            if num_valid_tokens == bsz * seq_len:
+                flat_starts = starts.flatten()
+                start_positions = torch.nonzero(flat_starts, as_tuple=False).flatten()
+                cu_seqlens = torch.cat([
+                    start_positions,
+                    torch.tensor([num_valid_tokens], device=device, dtype=start_positions.dtype),
+                ]).to(torch.int32)
+                valid_indices = None
+            else:
+                valid_starts = (starts & valid).flatten()[valid_indices]
+                start_positions = torch.nonzero(valid_starts, as_tuple=False).flatten()
+                cu_seqlens = torch.cat([
+                    start_positions,
+                    torch.tensor([num_valid_tokens], device=device, dtype=start_positions.dtype),
+                ]).to(torch.int32)
 
         if cu_seqlens.numel() >= 2:
             max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
