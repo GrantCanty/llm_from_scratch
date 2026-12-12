@@ -196,6 +196,27 @@ def write_run_metrics(decoder, path, *, run_id, status, code_revision=None):
     finally:
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
+    if 'test' in summary:
+        test_payload = portable({
+            'format': 'llm_by_scratch.test_metrics', 'format_version': 1,
+            'run_id': run_id, 'status': status, 'code_revision': code_revision,
+            'progress': report['progress'],
+            'test': summary['test'],
+            'validation': summary.get('validation'),
+            'test_source': decoder.checkpoint_metadata.get('test'),
+        })
+        test_path = path.parent / 'test_metrics.json'
+        temp_test = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False,
+                                             encoding='utf-8') as file:
+                temp_test = file.name
+                json.dump(test_payload, file, indent=2, allow_nan=False, ensure_ascii=False)
+                file.write('\n')
+            os.replace(temp_test, test_path)
+        finally:
+            if temp_test and os.path.exists(temp_test):
+                os.unlink(temp_test)
     return report
 
 
@@ -208,7 +229,7 @@ def upload_run(api, repo_id, run_directory, run_id):
             raise FileNotFoundError(folder / filename)
     return api.upload_folder(
         repo_id=repo_id, repo_type='model', folder_path=str(folder), path_in_repo=run_id,
-        allow_patterns=['model.pth', 'metrics.json', 'milestone_references.json', '*.png'],
+        allow_patterns=['model.pth', 'metrics.json', 'test_metrics.json', 'milestone_references.json', '*.png'],
         commit_message=f'Save training run {run_id} with evaluation metrics',
     )
 
