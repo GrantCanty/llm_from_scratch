@@ -603,6 +603,10 @@ def _(
                 train_loader.close()
                 if _schedule_file is not None:
                     _schedule_file.unlink(missing_ok=True)
+                import gc as _gc
+                _gc.collect()
+                from decoder.streaming import _release_arrow_memory
+                _release_arrow_memory()
     mo.md(f"Training finished. Full checkpoint: `{checkpoint_path}`")
     return checkpoint_path, metrics_path, model, run_directory, run_id, train_results
 
@@ -646,33 +650,42 @@ def _(
         recipe["dataset"], recipe["source_range"]["start_row"], recipe["source_range"]["row_count"],
         _spec, 0, _spec["row_count"], name_a="train", name_b="test",
     )
-    _test_data = load_cached_source(
-        _spec, cache_root=cache_root, row_count=_spec["row_count"],
-        text_column=_spec["text_column"], filters={"language": _spec["language"]},
-    )
-    _packing = recipe["packing"]
-    _packed = pack_dataset(_test_data, tokenizer, _packing["context_length"],
-        eot_id=_packing["eot_id"], text_column=_spec["text_column"],
-        tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
-        cache_dir=str(cache_root / "packed"))
-    _loader = DataLoader(_packed, batch_size=recipe["loading"]["validation_batch_size"],
-        collate_fn=CausalLMCollator(_packing["context_length"], _packing["eot_id"]))
-    _bpb_rows = model.checkpoint_metadata.get("bpb_eval", {}).get("rows", 64)
-    for _split, _eval_loader, _data, _source in (
-        ("validation", val_loader, val_data, recipe["validation"]),
-        ("test", _loader, _test_data, _spec),
-    ):
-        print(f"Evaluating {_split} automatically...")
-        _metrics = evaluate_split(model, _eval_loader,
-            _data[_source["text_column"]], tokenizer, bpb_rows=_bpb_rows)
-        model.record_evaluation(_metrics, split=_split, metadata=_source)
-        print(f"{_split}: loss={_metrics['loss']:.4f}, "
-              f"token_accuracy={_metrics['token_accuracy']:.2%}, perplexity={_metrics['perplexity']:.2f}, "
-              f"bits/byte={_metrics['bits_per_byte']:.4f}")
-    model.checkpoint_metadata["test"] = _spec
-    model.save_checkpoint(checkpoint_path)
-    final_report = write_run_metrics(model, metrics_path, run_id=run_id,
-                                     status="evaluated", code_revision=code_revision)
+    _test_data = _packed = _loader = None
+    try:
+        _test_data = load_cached_source(
+            _spec, cache_root=cache_root, row_count=_spec["row_count"],
+            text_column=_spec["text_column"], filters={"language": _spec["language"]},
+        )
+        _packing = recipe["packing"]
+        _packed = pack_dataset(_test_data, tokenizer, _packing["context_length"],
+            eot_id=_packing["eot_id"], text_column=_spec["text_column"],
+            tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
+            cache_dir=str(cache_root / "packed"))
+        _loader = DataLoader(_packed, batch_size=recipe["loading"]["validation_batch_size"],
+            collate_fn=CausalLMCollator(_packing["context_length"], _packing["eot_id"]))
+        _bpb_rows = model.checkpoint_metadata.get("bpb_eval", {}).get("rows", 64)
+        for _split, _eval_loader, _data, _source in (
+            ("validation", val_loader, val_data, recipe["validation"]),
+            ("test", _loader, _test_data, _spec),
+        ):
+            print(f"Evaluating {_split} automatically...")
+            _metrics = evaluate_split(model, _eval_loader,
+                _data[_source["text_column"]], tokenizer, bpb_rows=_bpb_rows)
+            model.record_evaluation(_metrics, split=_split, metadata=_source)
+            print(f"{_split}: loss={_metrics['loss']:.4f}, "
+                  f"token_accuracy={_metrics['token_accuracy']:.2%}, perplexity={_metrics['perplexity']:.2f}, "
+                  f"bits/byte={_metrics['bits_per_byte']:.4f}")
+        model.checkpoint_metadata["test"] = _spec
+        model.save_checkpoint(checkpoint_path)
+        final_report = write_run_metrics(model, metrics_path, run_id=run_id,
+                                         status="evaluated", code_revision=code_revision)
+    finally:
+        _loader = _packed = _test_data = None
+        model.cleanup_memory()
+        import gc as _gc
+        _gc.collect()
+        from decoder.streaming import _release_arrow_memory
+        _release_arrow_memory()
     mo.vstack([
         mo.md(f"**Final evaluation: loss and token accuracy** — results saved to `{metrics_path}`"),
         mo.ui.table([{"split": split, **{key: value for key, value in metrics.items() if key not in ('accuracy', 'token_accuracy')},

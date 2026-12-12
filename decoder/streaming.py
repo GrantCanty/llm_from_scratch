@@ -264,6 +264,7 @@ class ShuffledRowGroupLoader:
 
     def close(self):
         self._stop_event.set()
+        _release_arrow_memory()
 
     def _read_and_pack_group(self, local_path, packet, order_idx):
         import pyarrow.parquet as pq
@@ -275,15 +276,23 @@ class ShuffledRowGroupLoader:
         start = packet['slice_start']
         stop = packet['slice_stop']
         texts = table.slice(start, stop - start).column(text_col).to_pylist()
+        del table, parquet
+        _release_arrow_memory()
         if self.shuffle and len(texts) > 1:
             rng = np.random.default_rng((self.seed + self.epoch * 1_000_003 + order_idx * 9_973) % (2 ** 63))
             perm = rng.permutation(len(texts))
             texts = [texts[i] for i in perm]
+            del perm
 
         def tokenized_docs():
+            nonlocal texts
             bs = self.tokenization_batch_size
-            for i in range(0, len(texts), bs):
-                yield from self.tokenizer.encode_batch(texts[i:i + bs], allowed_special='all')
+            try:
+                for i in range(0, len(texts), bs):
+                    batch = texts[i:i + bs]
+                    yield from self.tokenizer.encode_batch(batch, allowed_special='all')
+            finally:
+                texts = None
 
         return iter_packed_windows(tokenized_docs(), self.context_length, self.eot_id)
 
@@ -383,11 +392,24 @@ class ShuffledRowGroupLoader:
                     self.group_order_idx = self._num_groups
                     self.example_idx = 0
                     self.done = True
+                del window_iter
         finally:
             if executor is not None:
                 for fut in futures.values():
                     fut.cancel()
                 executor.shutdown(wait=False, cancel_futures=True)
+            futures.clear()
+            _release_arrow_memory()
+
+
+def _release_arrow_memory():
+    import sys
+    pa = sys.modules.get('pyarrow')
+    if pa is not None:
+        try:
+            pa.default_memory_pool().release_unused()
+        except Exception:
+            pass
 
 
 def streaming_loader(loader):
