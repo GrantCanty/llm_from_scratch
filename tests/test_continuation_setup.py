@@ -136,10 +136,11 @@ class ContinuationSetupTests(unittest.TestCase):
             args = dict(AutomaticCheckpointer=Mock(), Decoder=Mock(return_value=model), Path=Path,
                 code_revision='revision', continuation_checkpoint=Mock(), datetime=datetime,
                 deepcopy=copy.deepcopy, fa4=SimpleNamespace(flash_attn_func=None), hf_api=Mock(),
-                mo=Mock(), prepared_scored_tokens=99,
+                mo=Mock(),
                 recipe={'source_range': {'start_row': 0, 'row_count': 3}, 'validation': {'text_column': 'text'}},
-                run_plan=plan, tokenized_train=Packed(), tokenizer=Mock(), train_data=[1, 2, 3],
-                train_loader=Mock(), val_data=Validation(), val_loader=Mock(), write_run_metrics=Mock())
+                run_plan=plan, tokenizer=Mock(),
+                train_loader=Mock(actual_row_count=3, num_groups=1),
+                val_data=Validation(), val_loader=Mock(), write_run_metrics=Mock())
             namespace['_'](**args)
             options = model.resume.call_args.kwargs
             self.assertEqual(options['max_tokens'], 100)

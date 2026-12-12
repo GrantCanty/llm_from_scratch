@@ -113,23 +113,135 @@ def _read_remote_row_group(source, filename, group, metadata, token):
 
 def _local_row_group(source, entry, group, metadata, directory, hub_cache, token):
     import pyarrow.parquet as pq
+    from filelock import FileLock
     folder = directory / 'row-groups' / _digest(entry['filename'])
+    folder.mkdir(parents=True, exist_ok=True)
     path = folder / f'{group:06d}.parquet'
     if path.exists():
         return path
-    local = _cached_full_shard(source, entry['filename'], hub_cache, token)
-    if local:
-        table = pq.ParquetFile(local).read_row_group(group)
-    else:
-        print(f"Downloading row group {group}: {source['repo']}/{entry['filename']}")
-        table = _read_remote_row_group(source, entry['filename'], group, metadata, token)
-    temporary = path.with_suffix('.tmp')
-    try:
-        pq.write_table(table, temporary)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with FileLock(str(folder / f'.{group:06d}.lock')):
+        if path.exists():
+            return path
+        local = _cached_full_shard(source, entry['filename'], hub_cache, token)
+        if local:
+            table = pq.ParquetFile(local).read_row_group(group)
+        else:
+            print(f"Downloading row group {group}: {source['repo']}/{entry['filename']}")
+            if metadata is None:
+                metadata = _parquet_metadata(source, entry, directory, hub_cache, token)
+            table = _read_remote_row_group(source, entry['filename'], group, metadata, token)
+        temporary = path.with_suffix('.tmp')
+        try:
+            pq.write_table(table, temporary)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
     return path
+
+
+def _validate_source_spec(spec):
+    import re
+    source = {key: spec[key] for key in ('repo', 'config', 'split', 'revision')}
+    if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', source['revision'] or ''):
+        raise ValueError('Pin the dataset revision to a full commit hash before caching source data')
+    return source
+
+
+def check_split_overlap(spec_a, start_a, count_a, spec_b, start_b, count_b, *,
+                        name_a='train', name_b='evaluation'):
+    """Raise ValueError if two splits point to the same dataset/split with overlapping rows."""
+    key_a = (spec_a.get('repo'), spec_a.get('config'), spec_a.get('split'))
+    key_b = (spec_b.get('repo'), spec_b.get('config'), spec_b.get('split'))
+    if key_a != key_b:
+        return
+    if count_a <= 0 or count_b <= 0:
+        return
+    end_a = start_a + count_a
+    end_b = start_b + count_b
+    if start_a < end_b and start_b < end_a:
+        raise ValueError(
+            f'{name_a} rows [{start_a:,}, {end_a:,}) overlap with '
+            f'{name_b} rows [{start_b:,}, {end_b:,}) in {key_a[0]} ({key_a[1]}/{key_a[2]})'
+        )
+
+
+def plan_row_groups(spec, *, cache_root, start_row=0, row_count, text_column='text'):
+    """Resolve Parquet footers and return exact row-group packets for [start_row, start_row + row_count).
+
+    Downloads only tiny metadata footers (cached on disk), never the row-group data.
+    """
+    from filelock import FileLock
+
+    for name, value in (('start_row', start_row), ('row_count', row_count)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f'{name} must be a nonnegative integer')
+    source = _validate_source_spec(spec)
+    root = Path(cache_root).expanduser().resolve()
+    directory = root / 'source-shards' / _digest(source)
+    directory.mkdir(parents=True, exist_ok=True)
+    hub_cache = root / 'hub'
+    token = os.getenv('HF_TOKEN_1') or os.getenv('HF_TOKEN')
+    with FileLock(str(directory / '.manifest.lock')):
+        manifest = _source_manifest(source, directory, token)
+        remaining_skip, remaining_take = start_row, row_count
+        packets = []
+        manifest_dirty = False
+        for entry in manifest['files']:
+            if remaining_take == 0:
+                break
+            if entry['rows'] is not None and remaining_skip >= entry['rows']:
+                remaining_skip -= entry['rows']
+                continue
+            metadata = _parquet_metadata(source, entry, directory, hub_cache, token)
+            if entry['rows'] is None:
+                entry['rows'] = metadata.num_rows
+                manifest_dirty = True
+            if remaining_skip >= entry['rows']:
+                remaining_skip -= entry['rows']
+                continue
+            for group in range(metadata.num_row_groups):
+                count = metadata.row_group(group).num_rows
+                if remaining_skip >= count:
+                    remaining_skip -= count
+                    continue
+                slice_start = remaining_skip
+                remaining_skip = 0
+                take = min(count - slice_start, remaining_take)
+                if take <= 0:
+                    break
+                packets.append({
+                    'filename': entry['filename'],
+                    'group': group,
+                    'num_rows': count,
+                    'slice_start': slice_start,
+                    'slice_stop': slice_start + take,
+                })
+                remaining_take -= take
+                if remaining_take == 0:
+                    break
+        if manifest_dirty:
+            _write_json(directory / 'manifest.json', manifest)
+    return {
+        'source': source,
+        'directory': directory,
+        'hub_cache': hub_cache,
+        'text_column': text_column,
+        'start_row': start_row,
+        'requested_row_count': row_count,
+        'actual_row_count': sum(p['slice_stop'] - p['slice_start'] for p in packets),
+        'packets': packets,
+    }
+
+
+def ensure_row_group(plan, packet, token=None):
+    """Download and cache one Parquet row group from a plan, returning its local Path."""
+    if token is None:
+        token = os.getenv('HF_TOKEN_1') or os.getenv('HF_TOKEN')
+    entry = {'filename': packet['filename']}
+    metadata = _parquet_metadata(plan['source'], entry, plan['directory'], plan['hub_cache'], token)
+    return _local_row_group(
+        plan['source'], entry, packet['group'], metadata, plan['directory'], plan['hub_cache'], token,
+    )
 
 
 def _iter_local_range(source, directory, hub_cache, start_row, row_count, text_column, filters):

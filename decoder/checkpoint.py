@@ -101,6 +101,10 @@ def restore_loader_generators(loader, state):
 def loader_spec(loader):
     from dataclasses import asdict, is_dataclass
     from torch.utils.data import DataLoader
+    from .streaming import streaming_loader
+    stream = streaming_loader(loader)
+    if stream is not None:
+        return stream.config_dict()
     if isinstance(loader, (list, tuple)):
         return dict(kind='batches', length=len(loader))
     if not isinstance(loader, DataLoader):
@@ -131,7 +135,10 @@ def loader_spec(loader):
 def validate_resume_loader(loader, saved_spec=None):
     from torch.utils.data import (DataLoader, IterableDataset, RandomSampler,
                                   SequentialSampler, BatchSampler)
-    if isinstance(loader, (list, tuple)):
+    from .streaming import streaming_loader
+    if streaming_loader(loader) is not None:
+        pass
+    elif isinstance(loader, (list, tuple)):
         pass
     elif isinstance(loader, DataLoader):
         if loader.num_workers != 0 or isinstance(loader.dataset, IterableDataset):
@@ -141,7 +148,7 @@ def validate_resume_loader(loader, saved_spec=None):
         if resumable_sampler(loader) is None and (type(loader.sampler) not in (RandomSampler, SequentialSampler) or type(loader.batch_sampler) is not BatchSampler):
             raise ValueError('Resume does not support custom samplers/batch samplers')
     else:
-        raise ValueError('Resume requires a map-style DataLoader or a list/tuple of fixed batches')
+        raise ValueError('Resume requires a map-style DataLoader, ShuffledRowGroupLoader, or a list/tuple of fixed batches')
     if saved_spec is not None and loader_spec(loader) != saved_spec:
         raise ValueError('Loader/dataset configuration differs from the checkpoint')
 
@@ -181,13 +188,18 @@ def validate_optimizer_snapshot(optimizer, model, payload):
 
 
 
-def direct_epoch(loader, sampler_state, device):
+def direct_epoch(loader, cursor_state, device):
     """Start at committed indices without fetching a consumed data prefix."""
+    from .streaming import streaming_loader
+    stream = streaming_loader(loader)
+    if stream is not None:
+        stream.load_state_dict(cursor_state)
+        return iter(stream)
     from .sampling import resumable_sampler
     sampler = resumable_sampler(loader)
     if sampler is None:
         raise ValueError('Recreate the loader with ResumableBatchSampler')
-    sampler.load_state_dict(sampler_state)
+    sampler.load_state_dict(cursor_state)
     current_rng = rng_state(device)
     generators = loader_generator_state(loader)
     try:
@@ -205,6 +217,9 @@ def epoch_is_complete(state):
         return True
     if not state.get('checkpoint_safe'):
         return False
+    stream = state.get('stream_state')
+    if stream is not None:
+        return bool(stream.get('done'))
     sampler = state.get('sampler_state')
     if sampler is not None:
         total = sampler['dataset_length']

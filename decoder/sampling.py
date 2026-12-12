@@ -127,14 +127,31 @@ def resumable_sampler(loader):
 
 
 def evaluation_view(loader):
+    from .streaming import streaming_loader
+    stream = streaming_loader(loader)
+    if stream is not None:
+        return stream.evaluation()
     sampler = resumable_sampler(loader)
     return sampler.evaluation() if sampler is not None else nullcontext()
 
 
 def commit_loader_position(loader, progress):
     """Commit actual read batches, including zero-target batches, at a safe boundary."""
+    if progress is None:
+        return
+    from .streaming import streaming_loader
+    stream = streaming_loader(loader)
+    if stream is not None:
+        old_examples = stream.examples_consumed
+        delta = progress['batches_consumed_epoch'] - stream.batches_consumed
+        if delta > 0:
+            stream.commit_batches(delta)
+            progress['examples_consumed_epoch'] = stream.examples_consumed
+            progress['examples_consumed'] = progress.get('examples_consumed', 0) + stream.examples_consumed - old_examples
+        progress['stream_state'] = stream.state_dict()
+        return
     sampler = resumable_sampler(loader)
-    if sampler is None or progress is None:
+    if sampler is None:
         return
     previously_committed_batches = (sampler.position + sampler.batch_size - 1) // sampler.batch_size
     old_position = sampler.position

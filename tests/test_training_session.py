@@ -187,13 +187,16 @@ class RunArtifactsTests(unittest.TestCase):
         spec = dict(repo='test-source', config=None, split='train', revision='fixed',
                     language='English', row_count=2, text_column='text')
         model.checkpoint_metadata = {'test': spec, 'bpb_eval': {'rows': 1}}
-        recipe = dict(validation=spec, packing=dict(context_length=3, eot_id=256),
+        recipe = dict(dataset=dict(repo='train-source', config='train-cfg', split='train', revision='fixed'),
+                      source_range=dict(start_row=0, row_count=2),
+                      validation=spec, packing=dict(context_length=3, eot_id=256),
                       loading=dict(validation_batch_size=2))
         fake_mo = Mock()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             kwargs = dict(CausalLMCollator=CausalLMCollator, DataLoader=DataLoader,
-                cache_root=root, checkpoint_path=str(root / 'model.pth'), code_revision='code-sha',
+                cache_root=root, check_split_overlap=Mock(),
+                checkpoint_path=str(root / 'model.pth'), code_revision='code-sha',
                 evaluate_split=evaluate_split, hf_api=Mock(),
                 load_cached_source=Mock(return_value=raw),
                 metrics_path=str(root / 'metrics.json'), mo=fake_mo, model=model,

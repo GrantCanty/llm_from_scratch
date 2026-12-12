@@ -78,7 +78,8 @@ def _(code_repo):
     from decoder.training_session import (
         continuation_plan, source_text_rows, evaluate_split, write_run_metrics, upload_run, continuation_checkpoint,
     )
-    from decoder.source_cache import load_cached_source, load_legacy_source
+    from decoder.source_cache import load_cached_source, check_split_overlap
+    from decoder.streaming import ShuffledRowGroupLoader
     from decoder.automatic_checkpoints import AutomaticCheckpointer
     from decoder.molab_runtime import install_fa4
     from decoder.tokenizers import ByteTokenizer
@@ -90,7 +91,10 @@ def _(code_repo):
         Decoder, pack_dataset, CausalLMCollator, PACKING_SCHEMA_VERSION,
         ResumableBatchSampler, continuation_plan, source_text_rows,
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
-        evaluate_split, write_run_metrics, upload_run, load_cached_source, load_legacy_source, AutomaticCheckpointer, install_fa4, save_training_figures, checkpoint_summary, continuation_checkpoint,
+        evaluate_split, write_run_metrics, upload_run, load_cached_source,
+        check_split_overlap, ShuffledRowGroupLoader, AutomaticCheckpointer,
+        install_fa4, save_training_figures, checkpoint_summary,
+        continuation_checkpoint,
     )
 
 
@@ -104,11 +108,12 @@ def _(mo):
     interrupted chunk resumes at its committed packed-example cursor; a
     completed chunk advances to the next source documents for one pass.
 
-    Source rows give an approximate token budget. The prepared-data summary
-    below shows the actual scored tokens. Cached preparation is reused when
-    available. Source Parquet row groups are shared across models and row ranges;
-    overlapping requests download only missing needed groups. Accept the setup to automatically prepare data, train, evaluate,
-    save metrics and upload the run.
+    Source rows give an approximate token budget. Training streams shuffled
+    Parquet row groups and saves each downloaded group to the persistent cache
+    in the background so training begins as soon as the first group arrives.
+    Resuming jumps straight to the saved `(group_order_idx, example_idx)`
+    cursor without re-downloading earlier groups. Accept the setup to prepare
+    validation data, stream-train, evaluate, save metrics and upload the run.
     """)
     return
 
@@ -174,6 +179,7 @@ def _(mo, mode, selected_checkpoint):
         "checkpoint_upload": mo.ui.checkbox(value=True, label="Upload automatic checkpoints to Hugging Face during training"),
         "cache_dir": mo.ui.text(value="/marimo/.training-cache", label="Persistent preparation cache"),
         "output_dir": mo.ui.text(value="/marimo/checkpoints", label="Saved checkpoint directory"),
+        "prefetch_groups": mo.ui.number(start=0, value=2, label="Background Parquet row groups to prefetch ahead"),
     }
     if mode.value == "Continue training":
         mo.stop(selected_checkpoint is None, mo.md("Choose a checkpoint to load its saved training setup."))
@@ -348,6 +354,7 @@ def _(
     run_plan = {"recipe": data_recipe, "model_path": model_path, "new_data": new_data,
                 "config": model_config, "training": training_config,
                 "cache_dir": _settings["cache_dir"], "output_dir": _settings["output_dir"],
+                "prefetch_groups": int(_settings.get("prefetch_groups", 2)),
                 "upload_repo": repo_input.value.strip(),
                 "parent_reference": {"repo": repo_input.value.strip(), "revision": checkpoint_revision,
                                      "filename": checkpoint_picker.value},
@@ -406,57 +413,70 @@ def _(ByteTokenizer, PACKING_SCHEMA_VERSION, run_plan, tiktoken, version):
 
 
 @app.cell
-def _(Path, datasets, load_cached_source, load_legacy_source, recipe, run_plan, source_text_rows):
+def _(Path, check_split_overlap, load_cached_source, recipe, run_plan):
     cache_root = Path(run_plan["cache_dir"]).expanduser()
     cache_root.mkdir(parents=True, exist_ok=True)
-
-    def load_source(spec, start_row, row_count, text_column, cached):
-        if cached:
-            return load_cached_source(spec, cache_root=cache_root, start_row=start_row,
-                                      row_count=row_count, text_column=text_column)
-        return load_legacy_source(spec, cache_root=cache_root, start_row=start_row,
-                                  row_count=row_count, text_column=text_column)
-
-    train_data = load_source(recipe["dataset"], **recipe["source_range"],
-                             text_column=recipe["preprocessing"]["text_column"],
-                             cached=recipe["source_cache"]["train"])
-    val_data = load_source(recipe["validation"], 0, recipe["validation"]["row_count"],
-                           recipe["validation"]["text_column"],
-                           cached=recipe["source_cache"]["validation"])
-    if not run_plan["new_data"] and run_plan["model_path"] and len(train_data) != recipe["source_range"]["row_count"]:
-        raise ValueError("Recreated source range has a different document count")
-    if not len(train_data) or not len(val_data):
-        raise ValueError("No source data remains, or validation range is empty")
-    return cache_root, train_data, val_data
+    check_split_overlap(
+        recipe["dataset"], recipe["source_range"]["start_row"], recipe["source_range"]["row_count"],
+        recipe["validation"], 0, recipe["validation"]["row_count"],
+        name_a="train", name_b="validation",
+    )
+    val_data = load_cached_source(
+        recipe["validation"], cache_root=cache_root, start_row=0,
+        row_count=recipe["validation"]["row_count"],
+        text_column=recipe["validation"]["text_column"],
+    )
+    if not len(val_data):
+        raise ValueError("Validation range is empty")
+    return cache_root, val_data
 
 
 @app.cell
-def _(CausalLMCollator, cache_root, pack_dataset, recipe, tokenizer, train_data, val_data):
+def _(CausalLMCollator, cache_root, pack_dataset, recipe, tokenizer, val_data):
     _packing = recipe["packing"]
     _context = _packing["context_length"]
-    _seed = recipe["preprocessing"]["document_shuffle_seed"]
-    _source = train_data if _seed is None else train_data.shuffle(seed=_seed)
-    _kwargs = dict(context_length=_context, eot_id=_packing["eot_id"],
-                   tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
-                   cache_dir=str(cache_root / "packed"))
-    tokenized_train = pack_dataset(_source, tokenizer,
-        text_column=recipe["preprocessing"]["text_column"], **_kwargs)
-    tokenized_val = pack_dataset(val_data, tokenizer,
-        text_column=recipe["validation"]["text_column"], **_kwargs)
+    tokenized_val = pack_dataset(
+        val_data, tokenizer,
+        text_column=recipe["validation"]["text_column"],
+        context_length=_context, eot_id=_packing["eot_id"],
+        tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
+        cache_dir=str(cache_root / "packed"),
+    )
     collator = CausalLMCollator(_context, _packing["eot_id"])
-    return collator, tokenized_train, tokenized_val
+    return collator, tokenized_val
 
 
 @app.cell
-def _(DataLoader, ResumableBatchSampler, collator, recipe, run_plan, tokenized_train, tokenized_val, torch):
+def _(DataLoader, ShuffledRowGroupLoader, cache_root, collator, recipe, run_plan, tokenized_val, tokenizer, torch):
     _loading = recipe["loading"]
-    _sampler = {key: value for key, value in _loading["train_sampler"].items()
-                if key != "dataset_length"}
-    train_loader = DataLoader(
-        tokenized_train, batch_sampler=ResumableBatchSampler(tokenized_train, **_sampler),
-        generator=(torch.Generator().manual_seed(_loading["train_generator_seed"])
-                   if _loading.get("train_has_generator", True) else None),
-        collate_fn=collator, num_workers=0)
+    _packing = recipe["packing"]
+    _seed = recipe["preprocessing"]["document_shuffle_seed"]
+    _sampler_cfg = _loading.get("train_stream") or _loading.get("train_sampler") or {}
+    _batch_size = int(_sampler_cfg["batch_size"])
+    _drop_last = bool(_sampler_cfg.get("drop_last", False))
+    _shuffle = _seed is not None and bool(_sampler_cfg.get("shuffle", True))
+    _stream_seed = int(_sampler_cfg.get("seed", 123 if _seed is None else _seed))
+    _tokenizer_id = f"{recipe['tokenizer'].get('library', 'tiktoken')}:{recipe['tokenizer']['encoding']}:{recipe['tokenizer'].get('library_version', '')}"
+    train_loader = ShuffledRowGroupLoader.from_source(
+        recipe["dataset"], tokenizer,
+        cache_root=cache_root,
+        start_row=recipe["source_range"]["start_row"],
+        row_count=recipe["source_range"]["row_count"],
+        text_column=recipe["preprocessing"]["text_column"],
+        batch_size=_batch_size,
+        context_length=_packing["context_length"],
+        eot_id=_packing["eot_id"],
+        shuffle=_shuffle,
+        seed=_stream_seed,
+        drop_last=_drop_last,
+        tokenization_batch_size=_packing.get("tokenization_batch_size", 1000),
+        prefetch_groups=int(run_plan.get("prefetch_groups", 2)),
+        tokenizer_id=_tokenizer_id,
+    )
+    if not run_plan["new_data"] and run_plan["model_path"] and train_loader.actual_row_count != recipe["source_range"]["row_count"]:
+        raise ValueError("Recreated source range has a different document count")
+    if train_loader.actual_row_count == 0:
+        raise ValueError("No source data remains in the requested training range")
     val_loader = DataLoader(tokenized_val, batch_size=_loading["validation_batch_size"],
         shuffle=_loading.get("validation_shuffle", False),
         generator=(torch.Generator().manual_seed(123)
@@ -476,19 +496,14 @@ def _(DataLoader, ResumableBatchSampler, collator, recipe, run_plan, tokenized_t
 
 
 @app.cell
-def _(cache_root, mo, np, tokenized_train, train_loader):
-    _count_file = cache_root / f"tokens-{tokenized_train._fingerprint}.txt"
-    if _count_file.exists():
-        prepared_scored_tokens = int(_count_file.read_text())
-    else:
-        prepared_scored_tokens = sum(int(np.count_nonzero(np.diff(ids) == 0))
-            for batch in tokenized_train.select_columns(["document_ids"]).iter(batch_size=1024)
-            for ids in batch["document_ids"])
-        _count_file.write_text(str(prepared_scored_tokens))
-    mo.output.append(mo.md(f"**Prepared:** {len(tokenized_train):,} sequences, {len(train_loader):,} batches, "
-          f"{prepared_scored_tokens:,} scored tokens per full pass ({prepared_scored_tokens / 1e9:.3f}B). "
-          "An interrupted run trains only its remaining suffix."))
-    return (prepared_scored_tokens,)
+def _(mo, run_plan, train_loader):
+    mo.output.append(mo.md(
+        f"**Streaming ready:** {train_loader.actual_row_count:,} source documents across "
+        f"{train_loader.num_groups:,} shuffled Parquet row groups "
+        f"(prefetching {int(run_plan.get('prefetch_groups', 2))} ahead). "
+        "Training starts as soon as the first row group downloads."
+    ))
+    return
 
 
 @app.cell
@@ -500,9 +515,7 @@ def _(install_fa4, run_plan):
 @app.cell
 def _(
     AutomaticCheckpointer, Decoder, Path, code_revision, continuation_checkpoint, datetime, deepcopy, fa4, hf_api,
-    mo, prepared_scored_tokens, recipe, run_plan,
-    tokenized_train, tokenizer, train_data, train_loader,
-    val_data, val_loader, write_run_metrics,
+    mo, recipe, run_plan, tokenizer, train_loader, val_data, val_loader, write_run_metrics,
 ):
     _cfg = run_plan["config"]
     _kernel = fa4.flash_attn_func
@@ -515,10 +528,9 @@ def _(
         # resume() loads the saved architecture and weights.
         model = Decoder(n_layers=1, n_heads=1, emb_dim=8, context_length=2, vocab_size=4)
     _recipe = deepcopy(recipe)
-    _recipe["source_range"]["row_count"] = len(train_data)
-    _recipe["prepared_dataset"] = {"fingerprint": tokenized_train._fingerprint,
-                                   "packed_examples": len(tokenized_train),
-                                   "scored_tokens_per_pass": prepared_scored_tokens}
+    _recipe["source_range"]["row_count"] = train_loader.actual_row_count
+    _recipe["stream_plan"] = {"num_groups": train_loader.num_groups,
+                              "actual_row_count": train_loader.actual_row_count}
     _recipe["bpb_eval"] = _recipe.get("bpb_eval", {"rows": 64})
     _bpb = (val_data[:_recipe["bpb_eval"]["rows"]][recipe["validation"]["text_column"]], tokenizer)
     _directory = Path(run_plan["output_dir"]).expanduser()
@@ -585,6 +597,7 @@ def _(
             try:
                 _checkpointer.close(model)
             finally:
+                train_loader.close()
                 if _schedule_file is not None:
                     _schedule_file.unlink(missing_ok=True)
     mo.md(f"Training finished. Full checkpoint: `{checkpoint_path}`")
@@ -616,7 +629,7 @@ def _(final_report, model, mo, run_directory, run_id, save_training_figures, tra
 
 @app.cell
 def _(
-    CausalLMCollator, DataLoader, cache_root, checkpoint_path, code_revision,
+    CausalLMCollator, DataLoader, cache_root, check_split_overlap, checkpoint_path, code_revision,
     evaluate_split, hf_api, load_cached_source, metrics_path, mo, model,
     pack_dataset, recipe, run_id, tokenizer, val_data, val_loader, write_run_metrics,
 ):
@@ -626,6 +639,10 @@ def _(
         "revision": hf_api.dataset_info("PleIAs/common_corpus").sha,
         "language": "English", "row_count": 60_000, "text_column": "text",
     }
+    check_split_overlap(
+        recipe["dataset"], recipe["source_range"]["start_row"], recipe["source_range"]["row_count"],
+        _spec, 0, _spec["row_count"], name_a="train", name_b="test",
+    )
     _test_data = load_cached_source(
         _spec, cache_root=cache_root, row_count=_spec["row_count"],
         text_column=_spec["text_column"], filters={"language": _spec["language"]},

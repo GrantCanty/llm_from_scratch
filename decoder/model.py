@@ -7,6 +7,7 @@ from .training_controls import AdaptiveGradientClipper, scored_microbatch_groups
 from .schedules import LearningRateSchedule
 from .evaluation import evaluate_bpb
 from .sampling import resumable_sampler, evaluation_view, commit_loader_position
+from .streaming import streaming_loader
 from .update_metrics import snapshot_parameters, measure_updates
 import numpy as np
 import math
@@ -149,7 +150,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
         raise ValueError('max_updates must be a positive integer or None')
     if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, Integral) or max_tokens < 1):
         raise ValueError('max_tokens must be a positive integer or None')
-    if training_state is None and (resumable_sampler(train_loader) is not None or on_evaluation is not None):
+    if training_state is None and (resumable_sampler(train_loader) is not None or streaming_loader(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
     microbatches_seen = 0
@@ -302,13 +303,19 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
             model.train()
             replaying = prior is not None and epoch == start_epoch and not prior['epoch_complete']
             if replaying:
-                epoch_loader = (direct_epoch(train_loader, prior['sampler_state'], device)
-                                if prior.get('sampler_state') is not None
-                                else replay_epoch(train_loader, prior, device))
+                if prior.get('stream_state') is not None:
+                    epoch_loader = direct_epoch(train_loader, prior['stream_state'], device)
+                elif prior.get('sampler_state') is not None:
+                    epoch_loader = direct_epoch(train_loader, prior['sampler_state'], device)
+                else:
+                    epoch_loader = replay_epoch(train_loader, prior, device)
                 if training_state is not None:
                     training_state.update(epoch=epoch, epoch_start_rng=prior['epoch_start_rng'],
                         epoch_start_loader_generators=prior.get('epoch_start_loader_generators', {}))
             else:
+                stream = streaming_loader(train_loader)
+                if stream is not None:
+                    stream.set_epoch(epoch, reset=(prior is None and epoch == 0))
                 sampler = resumable_sampler(train_loader)
                 if sampler is not None:
                     sampler.set_epoch(epoch, reset=(prior is None and epoch == 0))

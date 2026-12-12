@@ -54,13 +54,26 @@ def continuation_plan(checkpoint, next_rows, recipe_override=None):
         recipe.pop('prepared_dataset', None)
     specs = state.get('loader_specs', {})
     train = specs.get('train', {})
-    sampler = train.get('resumable_batch_sampler')
-    if sampler is None:
-        raise ValueError('This notebook requires a checkpoint made with ResumableBatchSampler. '
-                         'Recreate an older loader with its original notebook to resume it.')
     val_spec = specs.get('val', {})
     if val_spec.get('sampler') not in ('SequentialSampler', 'RandomSampler'):
         raise ValueError('Unsupported saved validation sampler')
+    if train.get('kind') == 'shuffled_row_group_stream':
+        if val_spec.get('num_workers') != 0:
+            raise ValueError('Exact notebook resume requires num_workers=0')
+        recipe['loading'] = {
+            'train_stream': deepcopy(train),
+            'validation_batch_size': specs['val']['batch_size'],
+            'validation_drop_last': specs['val']['drop_last'],
+            'validation_shuffle': val_spec['sampler'] == 'RandomSampler',
+            'train_has_generator': False,
+            'validation_has_generator': 'loader' in state.get('val_loader_generators', {}),
+            'train_generator_seed': recipe.get('loading', {}).get('train_generator_seed', 123),
+        }
+        return recipe, new_data
+    sampler = train.get('resumable_batch_sampler')
+    if sampler is None:
+        raise ValueError('This notebook requires a checkpoint made with ShuffledRowGroupLoader or ResumableBatchSampler. '
+                         'Recreate an older loader with its original notebook to resume it.')
     if val_spec.get('num_workers') != 0 or train.get('num_workers') != 0:
         raise ValueError('Exact notebook resume requires num_workers=0')
     recipe['loading'] = {

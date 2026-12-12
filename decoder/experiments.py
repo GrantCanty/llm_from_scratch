@@ -158,23 +158,42 @@ def prepare_branch(path, cache_root, legacy_recipe=None):
     tokenizer = restore_tokenizer(recipe, payload['model_config'])
     specs = payload['training_state']['loader_specs']
     del payload
-    raw = _source(recipe['dataset'], cache_root, **recipe['source_range'],
-                  text_column=recipe['preprocessing']['text_column'], cached=recipe['source_cache']['train'])
-    if len(raw) != recipe['source_range']['row_count']:
-        raise ValueError('Recreated source range length differs from checkpoint')
+    loading = recipe['loading']
+    collator = CausalLMCollator(recipe['packing']['context_length'], tokenizer.eot_token)
     val = _source(recipe['validation'], cache_root, start_row=0,
         row_count=recipe['validation']['row_count'], text_column=recipe['validation']['text_column'],
         cached=recipe['source_cache']['validation'])
-    seed = recipe['preprocessing']['document_shuffle_seed']
-    packed = _pack(raw if seed is None else raw.shuffle(seed=seed), recipe, tokenizer,
-                   recipe['preprocessing']['text_column'], cache_root)
     val_packed = _pack(val, recipe, tokenizer, recipe['validation']['text_column'], cache_root)
-    loading = recipe['loading']
-    collator = CausalLMCollator(recipe['packing']['context_length'], tokenizer.eot_token)
-    train = DataLoader(packed, batch_sampler=ResumableBatchSampler(packed,
-        **{key: value for key, value in loading['train_sampler'].items() if key != 'dataset_length'}),
-        generator=torch.Generator().manual_seed(loading['train_generator_seed']) if loading['train_has_generator'] else None,
-        collate_fn=collator, num_workers=0)
+    if loading.get('train_stream') is not None:
+        from .streaming import ShuffledRowGroupLoader
+        stream_cfg = loading['train_stream']
+        train = ShuffledRowGroupLoader.from_source(
+            stream_cfg['source'], tokenizer,
+            cache_root=cache_root,
+            start_row=stream_cfg['start_row'],
+            row_count=stream_cfg['requested_row_count'],
+            text_column=stream_cfg['text_column'],
+            batch_size=stream_cfg['batch_size'],
+            context_length=stream_cfg['context_length'],
+            eot_id=stream_cfg['eot_id'],
+            shuffle=stream_cfg['shuffle'],
+            seed=stream_cfg['seed'],
+            drop_last=stream_cfg['drop_last'],
+            tokenization_batch_size=stream_cfg['tokenization_batch_size'],
+            tokenizer_id=stream_cfg.get('tokenizer_id'),
+        )
+    else:
+        raw = _source(recipe['dataset'], cache_root, **recipe['source_range'],
+                      text_column=recipe['preprocessing']['text_column'], cached=recipe['source_cache']['train'])
+        if len(raw) != recipe['source_range']['row_count']:
+            raise ValueError('Recreated source range length differs from checkpoint')
+        seed = recipe['preprocessing']['document_shuffle_seed']
+        packed = _pack(raw if seed is None else raw.shuffle(seed=seed), recipe, tokenizer,
+                       recipe['preprocessing']['text_column'], cache_root)
+        train = DataLoader(packed, batch_sampler=ResumableBatchSampler(packed,
+            **{key: value for key, value in loading['train_sampler'].items() if key != 'dataset_length'}),
+            generator=torch.Generator().manual_seed(loading['train_generator_seed']) if loading['train_has_generator'] else None,
+            collate_fn=collator, num_workers=0)
     validation = DataLoader(val_packed, batch_size=loading['validation_batch_size'],
         shuffle=loading['validation_shuffle'], drop_last=loading['validation_drop_last'],
         generator=torch.Generator().manual_seed(123) if loading['validation_has_generator'] else None,

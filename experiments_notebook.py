@@ -68,9 +68,9 @@ Its endpoint matches the baseline's saved update; strict token matching is
 enabled by default. All final scores use the same held-out source documents.
 New LR settings create an explicit fork; ordinary training resume stays strict.
 
-The shared local cache downloads only missing Parquet row groups. Footers
-locate nonzero offsets without downloading earlier document groups. Boundary
-groups may contain some extra rows. Downloaded data is separate from exposure.
+The shared local cache streams shuffled Parquet row groups and downloads only
+missing groups in the background. Footers locate nonzero offsets without
+downloading earlier document groups. Downloaded data is separate from exposure.
     '''))
     return
 

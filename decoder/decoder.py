@@ -208,7 +208,7 @@ class Decoder():
             if num_epochs is not None:
                 raise ValueError('Omit num_epochs with new_data=True; it adds one epoch')
             # The previous training cursor and generator belong to the old loader.
-            for key in ('sampler_state', 'loader_generators', 'epoch_start_loader_generators',
+            for key in ('sampler_state', 'stream_state', 'loader_generators', 'epoch_start_loader_generators',
                         'epoch_start_rng', 'examples_consumed_epoch'):
                 state.pop(key, None)
             state['loader_specs'] = {**state.get('loader_specs', {}), 'train': None}
@@ -228,6 +228,15 @@ class Decoder():
         specs = state.get('loader_specs', {})
         validate_resume_loader(train_loader, specs.get('train'))
         validate_resume_loader(val_loader, specs.get('val'))
+        from .streaming import streaming_loader
+        saved_stream = state.get('stream_state')
+        stream = streaming_loader(train_loader)
+        if saved_stream is not None:
+            if stream is None:
+                raise ValueError('Recreate the loader with ShuffledRowGroupLoader')
+            stream.validate_state_dict(saved_stream)
+        elif stream is not None and state['updates'] and not new_data:
+            raise ValueError('Checkpoint has no committed streaming cursor for this loader')
         for loader, key in ((train_loader, 'sampler_state'), (val_loader, 'val_sampler_state')):
             saved_sampler = state.get(key)
             sampler = resumable_sampler(loader)
@@ -287,12 +296,17 @@ class Decoder():
             del payload  # Do not retain a CPU copy of all weights/state throughout resumed training.
         elif 'continuation_rng' in state:
             restore_rng_state(state['continuation_rng'], self.device)
+        if state.get('stream_state') is not None:
+            streaming_loader(train_loader).load_state_dict(state['stream_state'])
         for loader, key in ((train_loader, 'sampler_state'), (val_loader, 'val_sampler_state')):
             if state.get(key) is not None:
                 resumable_sampler(loader).load_state_dict(state[key])
         restore_loader_generators(train_loader, state.get('loader_generators', {}))
         restore_loader_generators(val_loader, state.get('val_loader_generators', {}))
         if new_data:
+            stream = streaming_loader(train_loader)
+            if stream is not None:
+                stream.set_epoch(next_epoch, reset=True)
             sampler = resumable_sampler(train_loader)
             if sampler is not None:
                 sampler.set_epoch(next_epoch, reset=True)
