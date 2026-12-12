@@ -238,6 +238,7 @@ def _(mo, resolved_experiments):
         "save_individual_plots": mo.ui.checkbox(value=False, label="Keep per-run metrics.json files on disk"),
         "cache_dir": mo.ui.text(value="/cache/llm_by_scratch", label="Persistent cache directory"),
         "output_dir": mo.ui.text(value="/outputs/llm_by_scratch/grid_search", label="Grid search output directory"),
+        "resume_grid_dir": mo.ui.text(value="", label="Resume existing grid directory (optional; skips completed/diverged runs)"),
     }).form(submit_button_label="Run grid search")
 
     mo.vstack([
@@ -326,10 +327,31 @@ def _(
         "attention_backend": _backend,
     }
 
-    grid_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
-    grid_dir = Path(_s["output_dir"]).expanduser() / grid_id
-    grid_dir.mkdir(parents=True, exist_ok=True)
-    _results_file = grid_dir / "grid_results.json"
+    _resume_dir = _s["resume_grid_dir"].strip()
+    if _resume_dir:
+        grid_dir = Path(_resume_dir).expanduser()
+        _results_file = grid_dir / "grid_results.json"
+        if not _results_file.is_file():
+            raise FileNotFoundError(f"Resume grid_results.json not found: {_results_file}")
+        with open(_results_file, "r", encoding="utf-8") as _f:
+            grid_results = json.load(_f)
+        grid_id = grid_results["grid_id"]
+        print(f"Resuming grid search {grid_id} from {_results_file}")
+    else:
+        grid_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
+        grid_dir = Path(_s["output_dir"]).expanduser() / grid_id
+        grid_dir.mkdir(parents=True, exist_ok=True)
+        _results_file = grid_dir / "grid_results.json"
+        grid_results = {
+            "grid_id": grid_id,
+            "code_revision": code_revision,
+            "runs_per_config": _runs,
+            "rows_per_run": _rows_per_run,
+            "start_row": _start_row,
+            "max_tokens_per_run": _max_tokens,
+            "model_config": _base_model_cfg,
+            "experiments": [],
+        }
 
     def _build_train_kwargs(exp_params):
         p = deepcopy(exp_params)
@@ -372,32 +394,33 @@ def _(
         )
         return kwargs
 
-    grid_results = {
-        "grid_id": grid_id,
-        "code_revision": code_revision,
-        "runs_per_config": _runs,
-        "rows_per_run": _rows_per_run,
-        "start_row": _start_row,
-        "max_tokens_per_run": _max_tokens,
-        "model_config": _base_model_cfg,
-        "experiments": [],
-    }
-
+    _existing_by_name = {entry["name"]: entry for entry in grid_results["experiments"]}
     _total_jobs = len(resolved_experiments) * _runs
     _job_idx = 0
     for _exp in resolved_experiments:
-        _exp_entry = {
-            "name": _exp["name"],
-            "parent": _exp["parent"],
-            "root": _exp["root"],
-            "params": _exp["params"],
-            "runs": [],
+        if _exp["name"] in _existing_by_name:
+            _exp_entry = _existing_by_name[_exp["name"]]
+        else:
+            _exp_entry = {
+                "name": _exp["name"],
+                "parent": _exp["parent"],
+                "root": _exp["root"],
+                "params": _exp["params"],
+                "runs": [],
+            }
+            grid_results["experiments"].append(_exp_entry)
+            _existing_by_name[_exp["name"]] = _exp_entry
+        _completed_indices = {
+            r["run_index"] for r in _exp_entry["runs"]
+            if r.get("status", "complete") in ("complete", "diverged")
         }
-        grid_results["experiments"].append(_exp_entry)
         _train_kwargs = _build_train_kwargs(_exp["params"])
 
         for _r in range(_runs):
             _job_idx += 1
+            if _r in _completed_indices:
+                print(f"=== [{_job_idx}/{_total_jobs}] {_exp['name']} | run {_r + 1}/{_runs} — skipped (already done) ===")
+                continue
             _chunk_start = _start_row + _r * _rows_per_run
             _chunk_seed = int(_s["seed"]) + (_r if _s["increment_seed_per_chunk"] else 0)
             print(
@@ -429,35 +452,54 @@ def _(
                     flash_attn_varlen_func=_varlen_kernel,
                     seed=_chunk_seed,
                 )
-                _model.train(_train_loader, _val_loader, bpb_eval=_bpb, **_train_kwargs)
+                _diverged = False
+                _error_msg = None
+                try:
+                    _model.train(_train_loader, _val_loader, bpb_eval=_bpb, **_train_kwargs)
+                except FloatingPointError as _exc:
+                    _diverged = True
+                    _error_msg = str(_exc)
+                    print(f"!!! DIVERGED: {_exp['name']} run {_r + 1}: {_error_msg} — continuing grid search.")
 
                 _history = _model.evaluation_history
-                _curve = [
-                    {
+                _obs_by_update = {
+                    int(h["update"]): h for h in _model.training_history if "update" in h
+                }
+                _curve = []
+                for row in _history:
+                    if row.get("split") != "validation":
+                        continue
+                    _upd = int(row["update"])
+                    _obs = _obs_by_update.get(_upd, {})
+                    _curve.append({
                         "scored_tokens": int(row["scored_tokens"]),
-                        "update": int(row["update"]),
+                        "update": _upd,
                         "val_loss": float(row["loss"]),
                         "val_perplexity": float(row["perplexity"]),
                         "val_accuracy": float(row["accuracy"]),
                         "val_bpb": (float(row["bits_per_byte"]) if row.get("bits_per_byte") is not None else None),
-                    }
-                    for row in _history
-                    if row.get("split") == "validation"
-                ]
+                        "grad_norm": (float(_obs["grad_norm"]) if _obs.get("grad_norm") is not None else None),
+                        "clip_factor": (float(_obs["clip_factor"]) if _obs.get("clip_factor") is not None else None),
+                    })
                 _tok_rates = [row["tokens_per_second"] for row in _model.training_history if row.get("tokens_per_second")]
+                _clips = [row["clip_factor"] for row in _model.training_history if row.get("clip_factor") is not None]
                 _run_record = {
                     "run_index": _r,
+                    "status": "diverged" if _diverged else "complete",
+                    "error": _error_msg,
                     "start_row": _chunk_start,
                     "row_count": _rows_per_run,
                     "seed": _chunk_seed,
                     "scored_tokens": int(_model.training_state.get("scored_tokens", 0)),
                     "updates": int(_model.training_state.get("updates", 0)),
                     "mean_tokens_per_second": (sum(_tok_rates) / len(_tok_rates)) if _tok_rates else None,
+                    "min_clip_factor": min(_clips) if _clips else None,
+                    "mean_clip_factor": (sum(_clips) / len(_clips)) if _clips else None,
                     "curve": _curve,
                 }
                 _exp_entry["runs"].append(_run_record)
 
-                if _s["save_individual_plots"]:
+                if _s["save_individual_plots"] and not _diverged:
                     _run_dir = grid_dir / _exp["name"] / f"run_{_r + 1}"
                     _run_dir.mkdir(parents=True, exist_ok=True)
                     write_run_metrics(
@@ -530,6 +572,8 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
         all_tokens = []
         all_vals = []
         for _run in exp["runs"]:
+            if _run.get("status") == "diverged":
+                continue
             pts = [
                 (pt["scored_tokens"], pt[metric_key])
                 for pt in _run["curve"]
@@ -558,6 +602,8 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
         ("val_bpb", "Validation BPB (bits/byte)", False),
         ("val_perplexity", "Validation Perplexity", False),
         ("val_accuracy", "Validation Accuracy", True),
+        ("grad_norm", "Gradient Norm (raw)", False),
+        ("clip_factor", "Adaptive Clip Factor", False),
     ]
 
     _figures = {}
@@ -601,18 +647,44 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
         _fig.savefig(grid_dir / f"grid_{_key}.png", dpi=150)
         _figures[_key] = _fig
 
-    # Build summary table sorted by mean final val_loss.
+    # Build summary table sorted by mean final val_loss, with paired deltas vs. parent.
+    _exp_by_name = {e["name"]: e for e in grid_results["experiments"]}
     _summary_rows = []
     for _exp in grid_results["experiments"]:
-        _final_losses = [r["curve"][-1]["val_loss"] for r in _exp["runs"] if r["curve"]]
+        _complete = [r for r in _exp["runs"] if r.get("status", "complete") == "complete" and r["curve"]]
+        _diverged_count = sum(1 for r in _exp["runs"] if r.get("status") == "diverged")
+        _final_losses = [r["curve"][-1]["val_loss"] for r in _complete]
         _final_bpbs = [
             r["curve"][-1]["val_bpb"]
-            for r in _exp["runs"]
-            if r["curve"] and r["curve"][-1].get("val_bpb") is not None
+            for r in _complete
+            if r["curve"][-1].get("val_bpb") is not None
         ]
-        _final_accs = [r["curve"][-1]["val_accuracy"] for r in _exp["runs"] if r["curve"]]
-        _best_losses = [min(pt["val_loss"] for pt in r["curve"]) for r in _exp["runs"] if r["curve"]]
-        _rates = [r["mean_tokens_per_second"] for r in _exp["runs"] if r.get("mean_tokens_per_second")]
+        _final_accs = [r["curve"][-1]["val_accuracy"] for r in _complete]
+        _best_losses = [min(pt["val_loss"] for pt in r["curve"]) for r in _complete]
+        _rates = [r["mean_tokens_per_second"] for r in _complete if r.get("mean_tokens_per_second")]
+        _mean_clips = [r["mean_clip_factor"] for r in _complete if r.get("mean_clip_factor") is not None]
+        _min_clips = [r["min_clip_factor"] for r in _complete if r.get("min_clip_factor") is not None]
+
+        # Paired chunk-by-chunk delta vs parent (negative loss delta = better).
+        _delta_str = None
+        _win_str = None
+        _parent_name = _exp.get("parent")
+        if _parent_name and _parent_name in _exp_by_name:
+            _parent_by_idx = {
+                r["run_index"]: r["curve"][-1]["val_loss"]
+                for r in _exp_by_name[_parent_name]["runs"]
+                if r.get("status", "complete") == "complete" and r["curve"]
+            }
+            _deltas = [
+                r["curve"][-1]["val_loss"] - _parent_by_idx[r["run_index"]]
+                for r in _complete
+                if r["run_index"] in _parent_by_idx
+            ]
+            if _deltas:
+                _arr = np.array(_deltas, dtype=np.float64)
+                _delta_str = f"{_arr.mean():+.4f} ± {_arr.std():.4f}"
+                _wins = int(np.sum(_arr < 0))
+                _win_str = f"{_wins}/{len(_deltas)}"
 
         def _fmt(vals, scale=1.0, digits=4):
             if not vals:
@@ -622,12 +694,17 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
 
         _summary_rows.append({
             "name": _exp["name"],
-            "parent": _exp["parent"] or "(base)",
-            "runs": len(_final_losses),
+            "parent": _parent_name or "(base)",
+            "ok": len(_final_losses),
+            "diverged": _diverged_count,
             "final_val_loss": _fmt(_final_losses, digits=4),
+            "delta_vs_parent": _delta_str,
+            "wins": _win_str,
             "final_val_bpb": _fmt(_final_bpbs, digits=4),
             "final_val_acc_pct": _fmt(_final_accs, scale=100.0, digits=2),
             "best_val_loss": _fmt(_best_losses, digits=4),
+            "mean_clip": (round(float(np.mean(_mean_clips)), 3) if _mean_clips else None),
+            "min_clip": (round(float(np.min(_min_clips)), 3) if _min_clips else None),
             "mean_tok_per_s": (round(float(np.mean(_rates)), 0) if _rates else None),
             "_sort_loss": (float(np.mean(_final_losses)) if _final_losses else float("inf")),
         })
