@@ -60,7 +60,7 @@ class Decoder():
               accumulation_steps=1, adaptive_clip=False, clip_window=100,
               clip_multiplier=3., clip_min_history=20, max_updates=None, max_tokens=None,
               lr_decay='constant', decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
-              lr_sustain_steps=0, lr_sustain_tokens=0, bpb_eval=None,
+              lr_sustain_steps=0, lr_sustain_tokens=0, eval_tokens=None, bpb_eval=None,
               on_evaluation=None, checkpoint_lr_milestones=False):
         """Train with linear warmup and optional cosine decay (constant by default).
 
@@ -116,7 +116,7 @@ class Decoder():
         self.training_state = {}
         self.training_results = None
         self.training_config = dict(
-            num_epochs=num_epochs, eval_freq=eval_freq, eval_iter=eval_iter,
+            num_epochs=num_epochs, eval_freq=eval_freq, eval_iter=eval_iter, eval_tokens=eval_tokens,
             drop_rate=drop_rate, learning_rate=learning_rate, optimizer_type=optimizer_type,
             weight_decay=weight_decay, adamw_betas=adamw_betas,
             muon_learning_rate=muon_learning_rate, muon_weight_decay=muon_weight_decay,
@@ -141,6 +141,7 @@ class Decoder():
                                                      lr_decay=lr_decay, decay_steps=decay_steps,
                                                      decay_tokens=decay_tokens, min_lr_ratio=min_lr_ratio,
                                                      lr_sustain_steps=lr_sustain_steps, lr_sustain_tokens=lr_sustain_tokens,
+                                                     eval_tokens=eval_tokens,
                                                      bpb_eval=bpb_eval,
                                                      on_evaluation=self._evaluation_callback(on_evaluation),
                                                      checkpoint_lr_milestones=checkpoint_lr_milestones)
@@ -327,7 +328,8 @@ class Decoder():
                 lr_decay=config.get('lr_decay', 'constant'), decay_steps=config.get('decay_steps', 0),
                 decay_tokens=config.get('decay_tokens', 0), min_lr_ratio=config.get('min_lr_ratio', .1),
                 lr_sustain_steps=config.get('lr_sustain_steps', 0),
-                lr_sustain_tokens=config.get('lr_sustain_tokens', 0), bpb_eval=bpb_eval,
+                lr_sustain_tokens=config.get('lr_sustain_tokens', 0),
+                eval_tokens=config.get('eval_tokens'), bpb_eval=bpb_eval,
                 on_evaluation=self._evaluation_callback(on_evaluation),
                 checkpoint_lr_milestones=checkpoint_lr_milestones)
             return self.training_results

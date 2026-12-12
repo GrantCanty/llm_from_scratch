@@ -121,6 +121,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                                 resume_state=None, max_updates=None, max_tokens=None, lr_decay='constant',
                                 decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
                                 lr_sustain_steps=0, lr_sustain_tokens=0,
+                                eval_tokens=None,
                                 bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
     """Linear warmup with optional cosine decay; existing result tuple is preserved.
 
@@ -150,6 +151,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
         raise ValueError('max_updates must be a positive integer or None')
     if max_tokens is not None and (isinstance(max_tokens, bool) or not isinstance(max_tokens, Integral) or max_tokens < 1):
         raise ValueError('max_tokens must be a positive integer or None')
+    if eval_tokens is not None and (isinstance(eval_tokens, bool) or not isinstance(eval_tokens, Integral) or eval_tokens < 1):
+        raise ValueError('eval_tokens must be a positive integer or None')
     if training_state is None and (resumable_sampler(train_loader) is not None or streaming_loader(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
@@ -184,6 +187,14 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 peak_reserves.append(previous_peak)
     stop_update = global_step + 1 + max_updates if max_updates is not None else None
     stop_tokens = tokens_seen + max_tokens if max_tokens is not None else None
+    if eval_tokens is not None:
+        saved_next = prior.get('next_eval_tokens') if prior is not None else None
+        if saved_next is not None and prior.get('eval_tokens') == eval_tokens:
+            next_eval_tokens = saved_next
+        else:
+            next_eval_tokens = ((tokens_seen // eval_tokens) + 1) * eval_tokens
+    else:
+        next_eval_tokens = None
 
     def results():
         values = (train_losses, train_loss_by_pos_list, val_losses, val_loss_by_pos_list,
@@ -438,7 +449,18 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 first_floor = (on_evaluation is not None and checkpoint_lr_milestones and entering_floor
                                and 'first_floor' not in training_state['lr_checkpoint_updates'])
                 reasons = (('first_peak',) if first_peak else ()) + (('first_cooldown',) if first_cooldown else ()) + (('first_floor',) if first_floor else ())
-                if global_step % eval_freq == 0 or reasons:
+                if eval_tokens is not None:
+                    token_due = (global_step == 0) or (tokens_seen >= next_eval_tokens)
+                    if tokens_seen >= next_eval_tokens:
+                        while next_eval_tokens <= tokens_seen:
+                            next_eval_tokens += eval_tokens
+                    should_eval = token_due or bool(reasons)
+                    if training_state is not None:
+                        training_state['eval_tokens'] = eval_tokens
+                        training_state['next_eval_tokens'] = next_eval_tokens
+                else:
+                    should_eval = (global_step % eval_freq == 0) or bool(reasons)
+                if should_eval:
                     run_evaluation(reasons[:1])
                     for reason in reasons[1:]:
                         run_evaluation((reason,))

@@ -258,7 +258,8 @@ def _(mo, mode, selected_checkpoint):
             "clip_window": mo.ui.number(start=1, value=100, label="Clipping history window (fresh only)"),
             "clip_min_history": mo.ui.number(start=1, value=20, label="Clipping minimum history (fresh only)"),
             "update_norm_interval": mo.ui.number(start=0, value=100, label="Parameter/gradient diagnostics every N updates; 0 disables (fresh only)"),
-            "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates (fresh only)"),
+            "eval_tokens": mo.ui.number(start=0, value=1_000_000, label="Evaluate every N scored tokens; 0 uses eval_freq (fresh only)"),
+            "eval_freq": mo.ui.number(start=1, value=5, label="Evaluate every N updates when eval_tokens=0 (fresh only)"),
             "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
             "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         }
@@ -341,7 +342,8 @@ def _(
         training_config.update(
             learning_rate=_settings["adamw_learning_rate"],
             optimizer_type="muon" if _settings["optimizer_mode"] == "Muon + AdamW" else "adamw",
-            warmup_tokens=_warmup, lr_sustain_tokens=_sustain, decay_tokens=_horizon)
+            warmup_tokens=_warmup, lr_sustain_tokens=_sustain, decay_tokens=_horizon,
+            eval_tokens=(int(_settings["eval_tokens"]) or None))
         LearningRateSchedule(**{key: training_config[key] for key in (
             "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None
