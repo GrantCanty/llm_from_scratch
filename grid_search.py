@@ -84,13 +84,13 @@ def _(code_repo):
     from decoder.packing import CausalLMCollator, PACKING_SCHEMA_VERSION, pack_dataset
     from decoder.schedules import LearningRateSchedule
     from decoder.source_cache import check_split_overlap, load_cached_source
-    from decoder.streaming import ShuffledRowGroupLoader, _release_arrow_memory
+    from decoder.streaming import ShuffledRowGroupLoader, _release_arrow_memory as release_arrow_memory
     from decoder.tokenizers import ByteTokenizer
     from decoder.training_session import write_run_metrics
 
     return (
         ByteTokenizer, CausalLMCollator, Decoder, LearningRateSchedule,
-        PACKING_SCHEMA_VERSION, ShuffledRowGroupLoader, _release_arrow_memory,
+        PACKING_SCHEMA_VERSION, ShuffledRowGroupLoader, release_arrow_memory,
         check_split_overlap, install_fa4, load_cached_source, pack_dataset,
         write_run_metrics,
     )
@@ -254,10 +254,10 @@ def _(mo, resolved_experiments):
 def _(
     ByteTokenizer, CausalLMCollator, DataLoader, Decoder,
     LearningRateSchedule, PACKING_SCHEMA_VERSION, Path,
-    ShuffledRowGroupLoader, _release_arrow_memory, check_split_overlap,
-    code_revision, datetime, deepcopy, gc, hub, install_fa4, json, mo,
-    pack_dataset, resolved_experiments, settings, tiktoken, torch, version,
-    write_run_metrics,
+    ShuffledRowGroupLoader, check_split_overlap, code_revision, datetime,
+    deepcopy, gc, hub, install_fa4, json, mo, pack_dataset,
+    release_arrow_memory, resolved_experiments, settings, tiktoken, torch,
+    version, write_run_metrics,
 ):
     mo.stop(settings.value is None, mo.md("Configure and submit the form above to start the grid search."))
     _s = settings.value
@@ -521,12 +521,12 @@ def _(
                 _train_loader = None
                 _model = None
                 gc.collect()
-                _release_arrow_memory()
+                release_arrow_memory()
 
     # Release shared validation dataset once all grid runs finish.
     _val_loader = _tokenized_val = _val_data = None
     gc.collect()
-    _release_arrow_memory()
+    release_arrow_memory()
 
     mo.md(f"Grid search complete! Results saved to `{_results_file}`.")
     return grid_dir, grid_results
