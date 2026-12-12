@@ -352,6 +352,9 @@ def _(
             "start_row": _start_row,
             "max_tokens_per_run": _max_tokens,
             "model_config": _base_model_cfg,
+            "form_settings": dict(_s),
+            "dataset_spec": _dataset_spec,
+            "val_spec": _val_spec,
             "experiments": [],
         }
 
