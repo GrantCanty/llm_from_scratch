@@ -239,6 +239,8 @@ def _(mo, resolved_experiments):
         "cache_dir": mo.ui.text(value="/cache/llm_by_scratch", label="Persistent cache directory"),
         "output_dir": mo.ui.text(value="/outputs/llm_by_scratch/grid_search", label="Grid search output directory"),
         "resume_grid_dir": mo.ui.text(value="", label="Resume existing grid directory (optional; skips completed/diverged runs)"),
+        "upload_to_hf": mo.ui.checkbox(value=True, label="Upload grid results and plots to Hugging Face"),
+        "upload_repo": mo.ui.text(value="cheoso/gpt_test", label="Hugging Face model repository"),
     }).form(submit_button_label="Run grid search")
 
     mo.vstack([
@@ -721,6 +723,31 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
     for _key, _fig in _figures.items():
         mo.output.append(mo.md(f"**grid_{_key}.png**"))
         mo.output.append(_fig)
+    grid_artifacts = [f"grid_{k}.png" for k in _figures] + ["grid_results.json", "grid_summary.json"]
+    return (grid_artifacts,)
+
+
+@app.cell
+def _(grid_artifacts, grid_dir, grid_results, hub, mo, os, settings):
+    # Separate cell so uploads can be retried independently if the network blips.
+    _repo = settings.value["upload_repo"].strip()
+    if not settings.value["upload_to_hf"] or not _repo:
+        mo.stop(True, mo.md("Hugging Face upload skipped."))
+    _token = os.getenv("HF_TOKEN_1") or os.getenv("HF_TOKEN")
+    _api = hub.HfApi(token=_token)
+    _path_in_repo = f"grid_searches/{grid_results['grid_id']}"
+    _api.upload_folder(
+        repo_id=_repo,
+        repo_type="model",
+        folder_path=str(grid_dir),
+        path_in_repo=_path_in_repo,
+        allow_patterns=["grid_results.json", "grid_summary.json", "grid_*.png", "**/metrics.json"],
+        commit_message=f"Save grid search {grid_results['grid_id']} ({len(grid_artifacts)} artifacts)",
+    )
+    mo.md(
+        f"**Uploaded grid search results:** "
+        f"[{_repo}/{_path_in_repo}](https://huggingface.co/{_repo}/tree/main/{_path_in_repo})"
+    )
     return
 
 
