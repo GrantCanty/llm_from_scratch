@@ -86,13 +86,13 @@ def _(code_repo):
     from decoder.source_cache import check_split_overlap, load_cached_source
     from decoder.streaming import ShuffledRowGroupLoader, _release_arrow_memory as release_arrow_memory
     from decoder.tokenizers import ByteTokenizer
-    from decoder.training_session import write_run_metrics
+    from decoder.training_session import evaluate_split, write_run_metrics
 
     return (
         ByteTokenizer, CausalLMCollator, Decoder, LearningRateSchedule,
         PACKING_SCHEMA_VERSION, ShuffledRowGroupLoader, release_arrow_memory,
-        check_split_overlap, install_fa4, load_cached_source, pack_dataset,
-        write_run_metrics,
+        check_split_overlap, evaluate_split, install_fa4, load_cached_source,
+        pack_dataset, write_run_metrics,
     )
 
 
@@ -264,6 +264,8 @@ def _(Path, json, load_setup_path, mo, resolved_experiments):
         "eval_tokens": mo.ui.number(start=1, value=_get("eval_tokens", 5_000_000), label="Evaluate every N scored tokens"),
         "eval_iter": mo.ui.number(start=1, value=_get("eval_iter", 8), label="Batches per evaluation"),
         "bpb_rows": mo.ui.number(start=1, value=_get("bpb_rows", 64), label="Validation docs scored for val_bpb"),
+        "run_test_eval": mo.ui.checkbox(value=_get("run_test_eval", False), label="Run held-out test eval (PleIAs/common_corpus) after each run"),
+        "test_rows": mo.ui.number(start=1, value=_get("test_rows", 60_000), label="Test rows (used when test eval is enabled)"),
         "update_norm_interval": mo.ui.number(start=0, value=_get("update_norm_interval", 0), label="Gradient/update diagnostics interval (0 disables)"),
         "seed": mo.ui.number(start=0, value=_get("seed", 42), label="Base model seed"),
         "increment_seed_per_chunk": mo.ui.checkbox(value=_get("increment_seed_per_chunk", False), label="Use seed + chunk_index across runs"),
@@ -289,7 +291,7 @@ def _(
     ByteTokenizer, CausalLMCollator, DataLoader, Decoder,
     LearningRateSchedule, PACKING_SCHEMA_VERSION, Path,
     ShuffledRowGroupLoader, check_split_overlap, code_revision, datetime,
-    deepcopy, gc, hub, install_fa4, json, mo, pack_dataset,
+    deepcopy, evaluate_split, gc, hub, install_fa4, json, mo, pack_dataset,
     release_arrow_memory, resolved_experiments, settings, tiktoken, torch,
     version, write_run_metrics,
 ):
@@ -349,6 +351,35 @@ def _(
     _bpb_texts = _val_data[:int(_s["bpb_rows"])]["text"]
     _bpb = (_bpb_texts, _tokenizer)
 
+    _test_spec = None
+    _test_data = None
+    _packed_test = None
+    _test_loader = None
+    if _s["run_test_eval"]:
+        _test_spec = {
+            "repo": "PleIAs/common_corpus", "config": None, "split": "train",
+            "revision": _hf_api.dataset_info("PleIAs/common_corpus").sha,
+            "language": "English", "row_count": int(_s["test_rows"]), "text_column": "text",
+        }
+        check_split_overlap(
+            _dataset_spec, _start_row, _total_rows,
+            _test_spec, 0, _test_spec["row_count"],
+            name_a="train_grid", name_b="test",
+        )
+        _test_data = load_cached_source(
+            _test_spec, cache_root=_cache_root, row_count=_test_spec["row_count"],
+            text_column=_test_spec["text_column"], filters={"language": _test_spec["language"]},
+        )
+        _packed_test = pack_dataset(
+            _test_data, _tokenizer, _context,
+            eot_id=_eot_id, text_column=_test_spec["text_column"],
+            tokenization_batch_size=1000, cache_dir=str(_cache_root / "packed"),
+        )
+        _test_loader = DataLoader(
+            _packed_test, batch_size=_batch_size, shuffle=False,
+            drop_last=False, collate_fn=_collator, num_workers=0,
+        )
+
     _backend = _s["attention_backend"]
     _fa4 = install_fa4() if _backend == "fa4" else None
     _kernel = _fa4.flash_attn_func if _fa4 is not None else None
@@ -389,6 +420,7 @@ def _(
             "form_settings": dict(_s),
             "dataset_spec": _dataset_spec,
             "val_spec": _val_spec,
+            "test_spec": _test_spec,
             "experiments": [],
         }
 
@@ -523,6 +555,31 @@ def _(
                 _tok_rates = [row["tokens_per_second"] for row in _model.training_history if row.get("tokens_per_second")]
                 _clips = [row["clip_factor"] for row in _model.training_history if row.get("clip_factor") is not None]
                 _tcfg = _model.training_config or {}
+                _test_metrics = None
+                if _test_loader is not None and not _diverged:
+                    print(f"Evaluating held-out test split for {_exp['name']} run {_r + 1}...")
+                    _raw_test = evaluate_split(
+                        _model, _test_loader,
+                        _test_data[_test_spec["text_column"]], _tokenizer,
+                        bpb_rows=int(_s["bpb_rows"]),
+                    )
+                    _model.record_evaluation(_raw_test, split="test", metadata=_test_spec)
+                    _test_metrics = {
+                        "loss": float(_raw_test["loss"]),
+                        "perplexity": float(_raw_test["perplexity"]),
+                        "token_accuracy": float(_raw_test["token_accuracy"]),
+                        "bits_per_byte": (
+                            float(_raw_test["bits_per_byte"])
+                            if _raw_test.get("bits_per_byte") is not None else None
+                        ),
+                    }
+                    print(
+                        f"  test: loss={_test_metrics['loss']:.4f}, "
+                        f"acc={_test_metrics['token_accuracy']:.2%}, "
+                        f"ppl={_test_metrics['perplexity']:.2f}, "
+                        f"bpb={_test_metrics['bits_per_byte']:.4f}"
+                    )
+
                 _run_record = {
                     "run_index": _r,
                     "status": "diverged" if _diverged else "complete",
@@ -537,6 +594,7 @@ def _(
                     "clip_multiplier": (float(_tcfg["clip_multiplier"]) if _tcfg.get("clip_multiplier") is not None else None),
                     "min_clip_factor": min(_clips) if _clips else None,
                     "mean_clip_factor": (sum(_clips) / len(_clips)) if _clips else None,
+                    "test": _test_metrics,
                     "curve": _curve,
                 }
                 _exp_entry["runs"].append(_run_record)
@@ -563,8 +621,9 @@ def _(
                 gc.collect()
                 release_arrow_memory()
 
-    # Release shared validation dataset once all grid runs finish.
+    # Release shared validation and test datasets once all grid runs finish.
     _val_loader = _tokenized_val = _val_data = None
+    _test_loader = _packed_test = _test_data = None
     gc.collect()
     release_arrow_memory()
 
@@ -738,6 +797,9 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
         _clip_mults = [r["clip_multiplier"] for r in _complete if r.get("clip_multiplier") is not None]
         _adaptive_clip_val = (_adaptive_clips[0] if _adaptive_clips else _exp.get("params", {}).get("adaptive_clip"))
         _clip_mult_val = (_clip_mults[0] if _clip_mults else _exp.get("params", {}).get("clip_multiplier"))
+        _test_losses = [r["test"]["loss"] for r in _complete if r.get("test") and r["test"].get("loss") is not None]
+        _test_bpbs = [r["test"]["bits_per_byte"] for r in _complete if r.get("test") and r["test"].get("bits_per_byte") is not None]
+        _test_accs = [r["test"]["token_accuracy"] for r in _complete if r.get("test") and r["test"].get("token_accuracy") is not None]
 
         _summary_rows.append({
             "name": _exp["name"],
@@ -749,6 +811,9 @@ def _(colorsys, grid_dir, grid_results, json, mcolors, mo, np, plt):
             "wins": _win_str,
             "final_val_bpb": _fmt(_final_bpbs, digits=4),
             "final_val_acc_pct": _fmt(_final_accs, scale=100.0, digits=2),
+            "test_loss": _fmt(_test_losses, digits=4),
+            "test_bpb": _fmt(_test_bpbs, digits=4),
+            "test_acc_pct": _fmt(_test_accs, scale=100.0, digits=2),
             "best_val_loss": _fmt(_best_losses, digits=4),
             "adaptive_clip": _adaptive_clip_val,
             "clip_multiplier": _clip_mult_val,
