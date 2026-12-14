@@ -30,27 +30,34 @@ class GPTModel(torch.nn.Module):
         )
     
     def forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False):
+        # Build packed metadata outside torch.compile so .item() calls never cause graph breaks.
+        from .packed_metadata import build_packed_metadata
+        seq_meta = build_packed_metadata(
+            in_idx, attention_mask=attention_mask,
+            document_ids=document_ids, position_ids=position_ids,
+        )
         # Keep master parameters in FP32; autocast covers training, eval and generation.
         fn = self._compiled_forward if (self.training and getattr(self, "_compiled_forward", None) is not None) else self._forward
         if self.attention_backend == "fa4":
             if in_idx.device.type != "cuda":
                 raise ValueError("The fa4 backend requires a CUDA device")
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
+                return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden, seq_meta=seq_meta)
         if self.attention_backend == "flex" and in_idx.device.type == "cuda":
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
-        return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
+                return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden, seq_meta=seq_meta)
+        return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden, seq_meta=seq_meta)
 
-    def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False):
+    def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False, seq_meta=None):
         batch_size, seq_len = in_idx.shape
         if seq_len > self.pos_emb.num_embeddings:
             raise ValueError("Input sequence exceeds the model context length")
-        from .packed_metadata import build_packed_metadata
-        seq_meta = build_packed_metadata(
-            in_idx, attention_mask=attention_mask,
-            document_ids=document_ids, position_ids=position_ids,
-        )
+        if seq_meta is None:
+            from .packed_metadata import build_packed_metadata
+            seq_meta = build_packed_metadata(
+                in_idx, attention_mask=attention_mask,
+                document_ids=document_ids, position_ids=position_ids,
+            )
         tok_embeds = self.tok_emb(in_idx)
         pos_embeds = self.pos_emb(seq_meta.position_ids)
         x = tok_embeds + pos_embeds
