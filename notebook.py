@@ -265,6 +265,7 @@ def _(mo, mode, selected_checkpoint):
                 value="4096",
                 label="Cross-entropy mode (4096 = low VRAM, 0 = unchunked max speed) (fresh only)",
             ),
+            "compile_model": mo.ui.checkbox(value=True, label="Compile training backbone (torch.compile, static shapes; ~30-60s warmup on step 1) (fresh only)"),
             "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         }
     _fields.update(_common)
@@ -349,7 +350,8 @@ def _(
             warmup_tokens=_warmup, lr_sustain_tokens=_sustain, decay_tokens=_horizon,
             eval_tokens=(int(_settings["eval_tokens"]) or None),
             ce_chunk_size=("fused" if str(_settings["ce_chunk_size"]).startswith("fused")
-                           else (int(str(_settings["ce_chunk_size"]).split()[0]) or None)))
+                           else (int(str(_settings["ce_chunk_size"]).split()[0]) or None)),
+            compile_model=bool(_settings["compile_model"]))
         LearningRateSchedule(**{key: training_config[key] for key in (
             "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None

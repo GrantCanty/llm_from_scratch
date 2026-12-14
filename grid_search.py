@@ -275,6 +275,7 @@ def _(Path, json, load_setup_path, mo, resolved_experiments):
             value=str(_get("ce_chunk_size", "4096")),
             label="Cross-entropy mode (4096 = low VRAM, 0 = unchunked max speed)",
         ),
+        "compile_model": mo.ui.checkbox(value=_get("compile_model", True), label="Compile training backbone (torch.compile, static shapes; ~30-60s warmup on step 1)"),
         "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=_get("drop_rate", 0.1), label="Dropout"),
         "eval_tokens": mo.ui.number(start=1, value=_get("eval_tokens", 5_000_000), label="Evaluate every N scored tokens"),
         "eval_iter": mo.ui.number(start=1, value=_get("eval_iter", 8), label="Batches per evaluation"),
@@ -479,6 +480,7 @@ def _(
                     "fused" if str(v).startswith("fused") else (int(str(v).split()[0]) or None)
                 )
             )(p.pop("ce_chunk_size", _s["ce_chunk_size"])),
+            "compile_model": bool(p.pop("compile_model", _s["compile_model"])),
             "update_norm_interval": int(p.pop("update_norm_interval", _s["update_norm_interval"])),
             "max_tokens": eff_max_tokens,
             "lr_decay": lr_decay,

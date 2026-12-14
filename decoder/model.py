@@ -31,15 +31,16 @@ class GPTModel(torch.nn.Module):
     
     def forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False):
         # Keep master parameters in FP32; autocast covers training, eval and generation.
+        fn = self._compiled_forward if (self.training and getattr(self, "_compiled_forward", None) is not None) else self._forward
         if self.attention_backend == "fa4":
             if in_idx.device.type != "cuda":
                 raise ValueError("The fa4 backend requires a CUDA device")
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                return self._forward(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
+                return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
         if self.attention_backend == "flex" and in_idx.device.type == "cuda":
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                return self._forward(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
-        return self._forward(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
+                return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
+        return fn(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
 
     def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False):
         batch_size, seq_len = in_idx.shape
@@ -108,7 +109,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                                 resume_state=None, max_updates=None, max_tokens=None, lr_decay='constant',
                                 decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
                                 lr_sustain_steps=0, lr_sustain_tokens=0,
-                                eval_tokens=None, ce_chunk_size=4096,
+                                eval_tokens=None, ce_chunk_size=4096, compile_model=False,
                                 bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
     """Linear warmup with optional cosine decay; existing result tuple is preserved.
 
@@ -143,6 +144,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
     if ce_chunk_size is not None and ce_chunk_size != 'fused' and (
             isinstance(ce_chunk_size, bool) or not isinstance(ce_chunk_size, Integral) or ce_chunk_size < 1):
         raise ValueError("ce_chunk_size must be 'fused', a positive integer, or None")
+    if not isinstance(compile_model, bool):
+        raise ValueError('compile_model must be a boolean')
     if training_state is None and (resumable_sampler(train_loader) is not None or streaming_loader(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
@@ -154,6 +157,11 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
     peak_reserves = []
     tokens_seen, global_step = 0, -1
     cuda_device = torch.device(device) if torch.device(device).type == 'cuda' else None
+    if (compile_model and cuda_device is not None
+            and hasattr(model, '_forward')
+            and getattr(model, 'attention_backend', None) != 'fa4'
+            and getattr(model, '_compiled_forward', None) is None):
+        model._compiled_forward = torch.compile(model._forward, dynamic=False)
     start_epoch = 0
     if prior is not None:
         if not prior.get('checkpoint_safe'):

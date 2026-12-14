@@ -11,7 +11,7 @@ def _get_flex_attention(device_type):
         raise RuntimeError(
             "PyTorch flex_attention requires torch.nn.attention.flex_attention (PyTorch >= 2.5)"
         ) from exc
-    if device_type == "cuda":
+    if device_type == "cuda" and not torch.compiler.is_compiling():
         if _COMPILED_FLEX_ATTENTION is None:
             _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=True)
         return _COMPILED_FLEX_ATTENTION, create_block_mask
