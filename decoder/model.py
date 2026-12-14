@@ -154,12 +154,6 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
     peak_reserves = []
     tokens_seen, global_step = 0, -1
     cuda_device = torch.device(device) if torch.device(device).type == 'cuda' else None
-    if (cuda_device is not None and hasattr(model, 'trf_blocks')
-            and getattr(model, 'attention_backend', None) != 'fa4'
-            and not getattr(model, '_blocks_compiled', False)):
-        for block in model.trf_blocks:
-            block.compile(dynamic=True)
-        model._blocks_compiled = True
     start_epoch = 0
     if prior is not None:
         if not prior.get('checkpoint_safe'):
