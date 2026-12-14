@@ -38,6 +38,16 @@ def unpack_batch(batch):
     return input_batch, target_batch, None, None, None
 
 
+def _to_device(tensor, device):
+    """Transfer CPU tensors to CUDA via pinned memory with non_blocking=True."""
+    target = torch.device(device)
+    if target.type == "cuda" and tensor.device.type == "cpu":
+        if not tensor.is_pinned():
+            tensor = tensor.pin_memory()
+        return tensor.to(target, non_blocking=True)
+    return tensor.to(target)
+
+
 def _chunked_cross_entropy(hidden, targets, out_head, device, chunk_size=_CE_CHUNK_SIZE):
     """Compute mean token cross-entropy in chunks without materializing full [B*T, V] logits."""
     flat_hidden = hidden.reshape(-1, hidden.size(-1))
@@ -64,9 +74,9 @@ def _chunked_cross_entropy(hidden, targets, out_head, device, chunk_size=_CE_CHU
 
 
 def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=None, return_logits=False, document_ids=None, position_ids=None, ce_chunk_size=_CE_CHUNK_SIZE):
-    input_batch, target_batch = input_batch.to(device), target_batch.to(device)
+    input_batch, target_batch = _to_device(input_batch, device), _to_device(target_batch, device)
     
-    kwargs = {name: value.to(device) for name, value in
+    kwargs = {name: _to_device(value, device) for name, value in
               (("attention_mask", attention_mask), ("document_ids", document_ids),
                ("position_ids", position_ids)) if value is not None}
 
@@ -105,7 +115,7 @@ def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=Non
     loss_sums = token_losses.masked_fill(~valid, 0).sum(dim=0)
 
     if position_ids is not None:
-        positions = position_ids.to(device)
+        positions = _to_device(position_ids, device)
         counts = torch.zeros(model.pos_emb.num_embeddings, dtype=torch.long, device=device)
         loss_sums = torch.zeros(model.pos_emb.num_embeddings, device=device)
         counts.scatter_add_(0, positions.flatten(), valid.long().flatten())
@@ -140,7 +150,7 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None, ce_chunk_s
         if num_batches is not None and i >= num_batches:
             break
         input_batch, target_batch, attention_mask, document_ids, position_ids = unpack_batch(batch)
-        targets = target_batch.to(device)
+        targets = _to_device(target_batch, device)
         valid = targets != -100
         count = valid.sum().item()
         if count == 0:
@@ -149,11 +159,11 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None, ce_chunk_s
         if (eval_chunk is not None and eval_chunk > 0
                 and hasattr(model, "out_head") and hasattr(model, "_forward")
                 and targets.numel() > eval_chunk):
-            kwargs = {name: value.to(device) for name, value in
+            kwargs = {name: _to_device(value, device) for name, value in
                       (("attention_mask", attention_mask), ("document_ids", document_ids),
                        ("position_ids", position_ids)) if value is not None}
             with autocast_context(device):
-                hidden = model(input_batch.to(device), return_hidden=True, **kwargs)
+                hidden = model(_to_device(input_batch, device), return_hidden=True, **kwargs)
             flat_hidden = hidden.reshape(-1, hidden.size(-1))
             flat_targets = targets.reshape(-1)
             token_losses = torch.empty_like(flat_targets, dtype=torch.float32)

@@ -47,6 +47,8 @@ def build_optimizer(model, *, optimizer_type='adamw', learning_rate=4e-4,
         raise ValueError("optimizer_type must be 'adamw' or 'muon'")
     named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
     adam_kwargs = dict(lr=learning_rate, weight_decay=weight_decay, betas=adamw_betas)
+    if named and all(p.is_cuda for _, p in named):
+        adam_kwargs['fused'] = True
     if optimizer_type == 'adamw':
         return torch.optim.AdamW([{'params': [p for _, p in named],
                                   'optimizer_name': 'AdamW'}], **adam_kwargs)
