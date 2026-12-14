@@ -49,18 +49,19 @@ def _chunked_cross_entropy(hidden, targets, out_head, device, chunk_size=_CE_CHU
     return total_loss_sum / valid_count
 
 
-def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=None, return_logits=False, document_ids=None, position_ids=None):
+def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=None, return_logits=False, document_ids=None, position_ids=None, ce_chunk_size=_CE_CHUNK_SIZE):
     input_batch, target_batch = input_batch.to(device), target_batch.to(device)
     
     kwargs = {name: value.to(device) for name, value in
               (("attention_mask", attention_mask), ("document_ids", document_ids),
                ("position_ids", position_ids)) if value is not None}
 
-    if (not return_logits and hasattr(model, "out_head") and hasattr(model, "_forward")
-            and target_batch.numel() > _CE_CHUNK_SIZE):
+    if (not return_logits and ce_chunk_size is not None and ce_chunk_size > 0
+            and hasattr(model, "out_head") and hasattr(model, "_forward")
+            and target_batch.numel() > ce_chunk_size):
         with autocast_context(device):
             hidden = model(input_batch, return_hidden=True, **kwargs)
-        return _chunked_cross_entropy(hidden, target_batch, model.out_head, device)
+        return _chunked_cross_entropy(hidden, target_batch, model.out_head, device, chunk_size=ce_chunk_size)
 
     with autocast_context(device):
         logits = model(input_batch, **kwargs)
@@ -89,8 +90,8 @@ def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=Non
     
     return loss
 
-def calc_loss_loader(data_loader, model, device, num_batches=None):
-    metrics = calc_metrics_loader(data_loader, model, device, num_batches)
+def calc_loss_loader(data_loader, model, device, num_batches=None, ce_chunk_size=_CE_CHUNK_SIZE):
+    metrics = calc_metrics_loader(data_loader, model, device, num_batches, ce_chunk_size=ce_chunk_size)
     
     tmp = {}
     tmp['loss'] = metrics['loss']
@@ -100,7 +101,7 @@ def calc_loss_loader(data_loader, model, device, num_batches=None):
 
 
 @torch.no_grad()
-def calc_metrics_loader(data_loader, model, device, num_batches=None):
+def calc_metrics_loader(data_loader, model, device, num_batches=None, ce_chunk_size=_CE_CHUNK_SIZE):
     """Calculate token-weighted loss and accuracy; caller selects eval mode."""
     total_loss, total_correct, total_tokens = 0.0, 0, 0
     context_length = model.pos_emb.num_embeddings
@@ -117,7 +118,9 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None):
         count = valid.sum().item()
         if count == 0:
             continue
-        if hasattr(model, "out_head") and hasattr(model, "_forward") and targets.numel() > _CE_CHUNK_SIZE:
+        if (ce_chunk_size is not None and ce_chunk_size > 0
+                and hasattr(model, "out_head") and hasattr(model, "_forward")
+                and targets.numel() > ce_chunk_size):
             kwargs = {name: value.to(device) for name, value in
                       (("attention_mask", attention_mask), ("document_ids", document_ids),
                        ("position_ids", position_ids)) if value is not None}
@@ -127,12 +130,12 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None):
             flat_targets = targets.reshape(-1)
             token_losses = torch.empty_like(flat_targets, dtype=torch.float32)
             preds_correct = 0
-            for start in range(0, flat_hidden.size(0), _CE_CHUNK_SIZE):
-                h_chunk = flat_hidden[start:start + _CE_CHUNK_SIZE]
-                t_chunk = flat_targets[start:start + _CE_CHUNK_SIZE]
+            for start in range(0, flat_hidden.size(0), ce_chunk_size):
+                h_chunk = flat_hidden[start:start + ce_chunk_size]
+                t_chunk = flat_targets[start:start + ce_chunk_size]
                 with autocast_context(device):
                     c_logits = model.out_head(h_chunk)
-                token_losses[start:start + _CE_CHUNK_SIZE] = F.cross_entropy(
+                token_losses[start:start + ce_chunk_size] = F.cross_entropy(
                     c_logits.float(), t_chunk, ignore_index=-100, reduction="none"
                 )
                 preds_correct += ((c_logits.argmax(dim=-1) == t_chunk) & (t_chunk != -100)).sum().item()

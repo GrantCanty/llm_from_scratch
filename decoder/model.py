@@ -108,7 +108,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                                 resume_state=None, max_updates=None, max_tokens=None, lr_decay='constant',
                                 decay_steps=0, decay_tokens=0, min_lr_ratio=.1,
                                 lr_sustain_steps=0, lr_sustain_tokens=0,
-                                eval_tokens=None,
+                                eval_tokens=None, ce_chunk_size=4096,
                                 bpb_eval=None, on_evaluation=None, checkpoint_lr_milestones=False):
     """Linear warmup with optional cosine decay; existing result tuple is preserved.
 
@@ -140,6 +140,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
         raise ValueError('max_tokens must be a positive integer or None')
     if eval_tokens is not None and (isinstance(eval_tokens, bool) or not isinstance(eval_tokens, Integral) or eval_tokens < 1):
         raise ValueError('eval_tokens must be a positive integer or None')
+    if ce_chunk_size is not None and (isinstance(ce_chunk_size, bool) or not isinstance(ce_chunk_size, Integral) or ce_chunk_size < 1):
+        raise ValueError('ce_chunk_size must be a positive integer or None')
     if training_state is None and (resumable_sampler(train_loader) is not None or streaming_loader(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
@@ -218,7 +220,7 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                              training_state.get('last_evaluated_update') == update)
         if not already_evaluated:
             with evaluation_view(train_loader), evaluation_view(val_loader):
-                train_loss, train_loss_by_pos, val_loss, val_loss_by_pos, val_perplexity, val_accuracy = evaluate_model(model, train_loader, val_loader, device, eval_iter)
+                train_loss, train_loss_by_pos, val_loss, val_loss_by_pos, val_perplexity, val_accuracy = evaluate_model(model, train_loader, val_loader, device, eval_iter, ce_chunk_size=ce_chunk_size)
             val_bpb = None
             if bpb_eval is not None:
                 texts, tokenizer = bpb_eval
@@ -364,7 +366,8 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
                 for unpacked, count in microbatches:
                     input_batch, target_batch, attention_mask, document_ids, position_ids = unpacked
                     loss = utils.calc_loss_batch(input_batch, target_batch, model, device, attention_mask,
-                                                 document_ids=document_ids, position_ids=position_ids)
+                                                 document_ids=document_ids, position_ids=position_ids,
+                                                 ce_chunk_size=ce_chunk_size)
                     if not torch.isfinite(loss).item():
                         raise FloatingPointError('Non-finite training loss; optimizer update aborted')
                     weight = count / scored_tokens
@@ -479,11 +482,11 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
         train_loss_by_pos = val_loss_by_pos = None
 
 
-def evaluate_model(model, train_loader, val_loader, device, eval_iter):
+def evaluate_model(model, train_loader, val_loader, device, eval_iter, ce_chunk_size=4096):
     model.eval()
     with torch.no_grad():
-        train_loss = utils.calc_loss_loader(train_loader, model, device, num_batches=eval_iter)
-        val_metrics = utils.calc_metrics_loader(val_loader, model, device, num_batches=eval_iter)
+        train_loss = utils.calc_loss_loader(train_loader, model, device, num_batches=eval_iter, ce_chunk_size=ce_chunk_size)
+        val_metrics = utils.calc_metrics_loader(val_loader, model, device, num_batches=eval_iter, ce_chunk_size=ce_chunk_size)
     model.train()
 
     train_loss_by_pos = train_loss['loss_by_pos']

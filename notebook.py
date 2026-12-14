@@ -260,6 +260,11 @@ def _(mo, mode, selected_checkpoint):
             "update_norm_interval": mo.ui.number(start=0, value=100, label="Parameter/gradient diagnostics every N updates; 0 disables (fresh only)"),
             "eval_tokens": mo.ui.number(start=0, value=1_000_000, label="Evaluate every N scored tokens; 0 disables periodic eval (fresh only)"),
             "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
+            "ce_chunk_size": mo.ui.dropdown(
+                options=["4096", "8192", "16384", "32768", "0 (off)"],
+                value="8192",
+                label="Cross-entropy chunk size in tokens (smaller = less VRAM, 0 = off / max speed) (fresh only)",
+            ),
             "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         }
     _fields.update(_common)
@@ -342,7 +347,8 @@ def _(
             learning_rate=_settings["adamw_learning_rate"],
             optimizer_type="muon" if _settings["optimizer_mode"] == "Muon + AdamW" else "adamw",
             warmup_tokens=_warmup, lr_sustain_tokens=_sustain, decay_tokens=_horizon,
-            eval_tokens=(int(_settings["eval_tokens"]) or None))
+            eval_tokens=(int(_settings["eval_tokens"]) or None),
+            ce_chunk_size=(int(str(_settings["ce_chunk_size"]).split()[0]) or None))
         LearningRateSchedule(**{key: training_config[key] for key in (
             "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None
