@@ -5,6 +5,8 @@ import math
 import torch
 from torch.nn import functional as F
 
+from .utils import autocast_context
+
 
 @torch.inference_mode()
 def evaluate_bpb(model, texts, tokenizer):
@@ -33,7 +35,8 @@ def evaluate_bpb(model, texts, tokenizer):
                 end = min(len(tokens), context_length if scored == 0 else scored + stride)
                 start = max(0, end - context_length)
                 inputs = torch.tensor(sequence[start:end], device=device).unsqueeze(0)
-                logits = model(inputs)[0, scored - start:]
+                with autocast_context(device):
+                    logits = model(inputs)[0, scored - start:]
                 targets = torch.tensor(tokens[scored:end], device=device)
                 total_nll += F.cross_entropy(logits.float(), targets, reduction="sum").item()
                 scored = end

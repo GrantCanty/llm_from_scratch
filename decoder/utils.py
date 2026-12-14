@@ -1,5 +1,15 @@
+from contextlib import nullcontext
+
 import torch
 import torch.nn.functional as F
+
+
+def autocast_context(device):
+    """Enable bfloat16 mixed precision on CUDA devices that support it."""
+    target = torch.device(device)
+    if target.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
 
 
 def unpack_batch(batch):
@@ -16,7 +26,8 @@ def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=Non
     kwargs = {name: value.to(device) for name, value in
               (("attention_mask", attention_mask), ("document_ids", document_ids),
                ("position_ids", position_ids)) if value is not None}
-    logits = model(input_batch, **kwargs)
+    with autocast_context(device):
+        logits = model(input_batch, **kwargs)
 
     targets = target_batch
     token_losses = F.cross_entropy(
