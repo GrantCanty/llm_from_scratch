@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "marimo>=0.26.1", "torch", "datasets", "huggingface_hub",
-#     "tiktoken", "numpy", "matplotlib",
+#     "tiktoken", "numpy", "matplotlib", "liger-kernel",
 # ]
 # ///
 
@@ -271,9 +271,9 @@ def _(Path, json, load_setup_path, mo, resolved_experiments):
         "batch_size": mo.ui.number(start=1, value=_get("batch_size", 64), label="Microbatch size"),
         "accumulation_steps": mo.ui.number(start=1, value=_get("accumulation_steps", 1), label="Gradient accumulation steps"),
         "ce_chunk_size": mo.ui.dropdown(
-            options=["4096", "8192", "16384", "32768", "0 (off)"],
-            value=str(_get("ce_chunk_size", "8192")),
-            label="Cross-entropy chunk size in tokens (smaller = less VRAM, 0 = off / max speed)",
+            options=["fused (liger)", "4096", "8192", "16384", "32768", "0 (off)"],
+            value=str(_get("ce_chunk_size", "fused (liger)")),
+            label="Cross-entropy mode (fused = lowest VRAM + max speed, 0 = unchunked)",
         ),
         "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=_get("drop_rate", 0.1), label="Dropout"),
         "eval_tokens": mo.ui.number(start=1, value=_get("eval_tokens", 5_000_000), label="Evaluate every N scored tokens"),
@@ -475,7 +475,9 @@ def _(
             "drop_rate": float(p.pop("drop_rate", _s["drop_rate"])),
             "accumulation_steps": int(p.pop("accumulation_steps", _s["accumulation_steps"])),
             "ce_chunk_size": (
-                lambda v: (int(str(v).split()[0]) or None) if v is not None else None
+                lambda v: None if v is None else (
+                    "fused" if str(v).startswith("fused") else (int(str(v).split()[0]) or None)
+                )
             )(p.pop("ce_chunk_size", _s["ce_chunk_size"])),
             "update_norm_interval": int(p.pop("update_norm_interval", _s["update_norm_interval"])),
             "max_tokens": eff_max_tokens,

@@ -6,6 +6,20 @@ from torch.utils.checkpoint import checkpoint
 
 
 _CE_CHUNK_SIZE = 4096
+_LIGER_CE_CACHE = None
+
+
+def _get_liger_fused_ce():
+    """Return a cached LigerFusedLinearCrossEntropyLoss instance on CUDA if installed."""
+    global _LIGER_CE_CACHE
+    if _LIGER_CE_CACHE is not None:
+        return _LIGER_CE_CACHE or None
+    try:
+        from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
+        _LIGER_CE_CACHE = LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction="mean")
+    except Exception:
+        _LIGER_CE_CACHE = False
+    return _LIGER_CE_CACHE or None
 
 
 def autocast_context(device):
@@ -56,12 +70,25 @@ def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=Non
               (("attention_mask", attention_mask), ("document_ids", document_ids),
                ("position_ids", position_ids)) if value is not None}
 
-    if (not return_logits and ce_chunk_size is not None and ce_chunk_size > 0
-            and hasattr(model, "out_head") and hasattr(model, "_forward")
-            and target_batch.numel() > ce_chunk_size):
-        with autocast_context(device):
-            hidden = model(input_batch, return_hidden=True, **kwargs)
-        return _chunked_cross_entropy(hidden, target_batch, model.out_head, device, chunk_size=ce_chunk_size)
+    if (not return_logits and ce_chunk_size is not None
+            and hasattr(model, "out_head") and hasattr(model, "_forward")):
+        if ce_chunk_size == "fused":
+            liger_ce = _get_liger_fused_ce() if torch.device(device).type == "cuda" else None
+            if liger_ce is not None:
+                with autocast_context(device):
+                    hidden = model(input_batch, return_hidden=True, **kwargs)
+                    flat_hidden = hidden.reshape(-1, hidden.size(-1))
+                    weight = model.out_head.weight.to(flat_hidden.dtype)
+                    bias = model.out_head.bias.to(flat_hidden.dtype) if model.out_head.bias is not None else None
+                    return liger_ce(weight, flat_hidden, target_batch.reshape(-1), bias=bias)
+            # Fallback to chunked CE when liger-kernel or CUDA is unavailable.
+            effective_chunk = _CE_CHUNK_SIZE
+        else:
+            effective_chunk = ce_chunk_size
+        if effective_chunk > 0 and target_batch.numel() > effective_chunk:
+            with autocast_context(device):
+                hidden = model(input_batch, return_hidden=True, **kwargs)
+            return _chunked_cross_entropy(hidden, target_batch, model.out_head, device, chunk_size=effective_chunk)
 
     with autocast_context(device):
         logits = model(input_batch, **kwargs)
@@ -118,9 +145,10 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None, ce_chunk_s
         count = valid.sum().item()
         if count == 0:
             continue
-        if (ce_chunk_size is not None and ce_chunk_size > 0
+        eval_chunk = _CE_CHUNK_SIZE if ce_chunk_size == "fused" else ce_chunk_size
+        if (eval_chunk is not None and eval_chunk > 0
                 and hasattr(model, "out_head") and hasattr(model, "_forward")
-                and targets.numel() > ce_chunk_size):
+                and targets.numel() > eval_chunk):
             kwargs = {name: value.to(device) for name, value in
                       (("attention_mask", attention_mask), ("document_ids", document_ids),
                        ("position_ids", position_ids)) if value is not None}
@@ -130,12 +158,12 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None, ce_chunk_s
             flat_targets = targets.reshape(-1)
             token_losses = torch.empty_like(flat_targets, dtype=torch.float32)
             preds_correct = 0
-            for start in range(0, flat_hidden.size(0), ce_chunk_size):
-                h_chunk = flat_hidden[start:start + ce_chunk_size]
-                t_chunk = flat_targets[start:start + ce_chunk_size]
+            for start in range(0, flat_hidden.size(0), eval_chunk):
+                h_chunk = flat_hidden[start:start + eval_chunk]
+                t_chunk = flat_targets[start:start + eval_chunk]
                 with autocast_context(device):
                     c_logits = model.out_head(h_chunk)
-                token_losses[start:start + ce_chunk_size] = F.cross_entropy(
+                token_losses[start:start + eval_chunk] = F.cross_entropy(
                     c_logits.float(), t_chunk, ignore_index=-100, reduction="none"
                 )
                 preds_correct += ((c_logits.argmax(dim=-1) == t_chunk) & (t_chunk != -100)).sum().item()

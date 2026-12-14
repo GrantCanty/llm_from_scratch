@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "marimo>=0.26.1", "torch", "datasets", "huggingface_hub",
-#     "tiktoken", "numpy", "matplotlib",
+#     "tiktoken", "numpy", "matplotlib", "liger-kernel",
 # ]
 # ///
 
@@ -261,9 +261,9 @@ def _(mo, mode, selected_checkpoint):
             "eval_tokens": mo.ui.number(start=0, value=1_000_000, label="Evaluate every N scored tokens; 0 disables periodic eval (fresh only)"),
             "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
             "ce_chunk_size": mo.ui.dropdown(
-                options=["4096", "8192", "16384", "32768", "0 (off)"],
-                value="8192",
-                label="Cross-entropy chunk size in tokens (smaller = less VRAM, 0 = off / max speed) (fresh only)",
+                options=["fused (liger)", "4096", "8192", "16384", "32768", "0 (off)"],
+                value="fused (liger)",
+                label="Cross-entropy mode (fused = lowest VRAM + max speed, 0 = unchunked) (fresh only)",
             ),
             "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         }
@@ -348,7 +348,8 @@ def _(
             optimizer_type="muon" if _settings["optimizer_mode"] == "Muon + AdamW" else "adamw",
             warmup_tokens=_warmup, lr_sustain_tokens=_sustain, decay_tokens=_horizon,
             eval_tokens=(int(_settings["eval_tokens"]) or None),
-            ce_chunk_size=(int(str(_settings["ce_chunk_size"]).split()[0]) or None))
+            ce_chunk_size=("fused" if str(_settings["ce_chunk_size"]).startswith("fused")
+                           else (int(str(_settings["ce_chunk_size"]).split()[0]) or None)))
         LearningRateSchedule(**{key: training_config[key] for key in (
             "warmup_tokens", "lr_sustain_tokens", "decay_tokens", "lr_decay", "min_lr_ratio")})
         saved_progress = None

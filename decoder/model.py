@@ -140,8 +140,9 @@ def train_model_simple_function(model, train_loader, val_loader, optimizer, devi
         raise ValueError('max_tokens must be a positive integer or None')
     if eval_tokens is not None and (isinstance(eval_tokens, bool) or not isinstance(eval_tokens, Integral) or eval_tokens < 1):
         raise ValueError('eval_tokens must be a positive integer or None')
-    if ce_chunk_size is not None and (isinstance(ce_chunk_size, bool) or not isinstance(ce_chunk_size, Integral) or ce_chunk_size < 1):
-        raise ValueError('ce_chunk_size must be a positive integer or None')
+    if ce_chunk_size is not None and ce_chunk_size != 'fused' and (
+            isinstance(ce_chunk_size, bool) or not isinstance(ce_chunk_size, Integral) or ce_chunk_size < 1):
+        raise ValueError("ce_chunk_size must be 'fused', a positive integer, or None")
     if training_state is None and (resumable_sampler(train_loader) is not None or streaming_loader(train_loader) is not None or on_evaluation is not None):
         training_state = {}
     prior = cpu_snapshot(resume_state) if resume_state is not None else None
