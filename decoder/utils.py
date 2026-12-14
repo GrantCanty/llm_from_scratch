@@ -2,6 +2,10 @@ from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+
+_CE_CHUNK_SIZE = 4096
 
 
 def autocast_context(device):
@@ -20,12 +24,44 @@ def unpack_batch(batch):
     return input_batch, target_batch, None, None, None
 
 
+def _chunked_cross_entropy(hidden, targets, out_head, device, chunk_size=_CE_CHUNK_SIZE):
+    """Compute mean token cross-entropy in chunks without materializing full [B*T, V] logits."""
+    flat_hidden = hidden.reshape(-1, hidden.size(-1))
+    flat_targets = targets.reshape(-1)
+    valid_count = (flat_targets != -100).sum().clamp_min(1)
+    total_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+
+    def _chunk_loss_sum(h_chunk, t_chunk):
+        with autocast_context(device):
+            chunk_logits = out_head(h_chunk)
+        return F.cross_entropy(chunk_logits.float(), t_chunk, ignore_index=-100, reduction="sum")
+
+    for start in range(0, flat_hidden.size(0), chunk_size):
+        h_chunk = flat_hidden[start:start + chunk_size]
+        t_chunk = flat_targets[start:start + chunk_size]
+        if torch.is_grad_enabled() and h_chunk.requires_grad:
+            total_loss_sum = total_loss_sum + checkpoint(
+                _chunk_loss_sum, h_chunk, t_chunk, use_reentrant=False
+            )
+        else:
+            total_loss_sum = total_loss_sum + _chunk_loss_sum(h_chunk, t_chunk)
+
+    return total_loss_sum / valid_count
+
+
 def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=None, return_logits=False, document_ids=None, position_ids=None):
     input_batch, target_batch = input_batch.to(device), target_batch.to(device)
     
     kwargs = {name: value.to(device) for name, value in
               (("attention_mask", attention_mask), ("document_ids", document_ids),
                ("position_ids", position_ids)) if value is not None}
+
+    if (not return_logits and hasattr(model, "out_head") and hasattr(model, "_forward")
+            and target_batch.numel() > _CE_CHUNK_SIZE):
+        with autocast_context(device):
+            hidden = model(input_batch, return_hidden=True, **kwargs)
+        return _chunked_cross_entropy(hidden, target_batch, model.out_head, device)
+
     with autocast_context(device):
         logits = model(input_batch, **kwargs)
 
@@ -80,6 +116,41 @@ def calc_metrics_loader(data_loader, model, device, num_batches=None):
         valid = targets != -100
         count = valid.sum().item()
         if count == 0:
+            continue
+        if hasattr(model, "out_head") and hasattr(model, "_forward") and targets.numel() > _CE_CHUNK_SIZE:
+            kwargs = {name: value.to(device) for name, value in
+                      (("attention_mask", attention_mask), ("document_ids", document_ids),
+                       ("position_ids", position_ids)) if value is not None}
+            with autocast_context(device):
+                hidden = model(input_batch.to(device), return_hidden=True, **kwargs)
+            flat_hidden = hidden.reshape(-1, hidden.size(-1))
+            flat_targets = targets.reshape(-1)
+            token_losses = torch.empty_like(flat_targets, dtype=torch.float32)
+            preds_correct = 0
+            for start in range(0, flat_hidden.size(0), _CE_CHUNK_SIZE):
+                h_chunk = flat_hidden[start:start + _CE_CHUNK_SIZE]
+                t_chunk = flat_targets[start:start + _CE_CHUNK_SIZE]
+                with autocast_context(device):
+                    c_logits = model.out_head(h_chunk)
+                token_losses[start:start + _CE_CHUNK_SIZE] = F.cross_entropy(
+                    c_logits.float(), t_chunk, ignore_index=-100, reduction="none"
+                )
+                preds_correct += ((c_logits.argmax(dim=-1) == t_chunk) & (t_chunk != -100)).sum().item()
+            token_losses = token_losses.reshape_as(targets)
+            loss_sums = token_losses.masked_fill(~valid, 0).sum(dim=0)
+            counts_vec = valid.sum(dim=0)
+            if position_ids is not None:
+                positions = position_ids.to(device)
+                counts_vec = torch.zeros(context_length, dtype=torch.long, device=device)
+                loss_sums = torch.zeros(context_length, device=device)
+                counts_vec.scatter_add_(0, positions.flatten(), valid.long().flatten())
+                loss_sums.scatter_add_(0, positions.flatten(), token_losses.flatten())
+            width = loss_sums.size(0)
+            pos_loss_sums[:width] += loss_sums
+            pos_counts[:width] += counts_vec
+            total_loss += token_losses.sum().item()
+            total_correct += preds_correct
+            total_tokens += count
             continue
         loss, batch_pos_sums, batch_pos_counts, logits = calc_loss_batch(
             input_batch, targets, model, device, attention_mask, return_logits=True,

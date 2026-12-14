@@ -29,19 +29,19 @@ class GPTModel(torch.nn.Module):
             cfg['emb_dim'], cfg['vocab_size'], bias=False
         )
     
-    def forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None):
+    def forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False):
         # Keep master parameters in FP32; autocast covers training, eval and generation.
         if self.attention_backend == "fa4":
             if in_idx.device.type != "cuda":
                 raise ValueError("The fa4 backend requires a CUDA device")
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                return self._forward(in_idx, attention_mask, document_ids, position_ids)
+                return self._forward(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
         if self.attention_backend == "flex" and in_idx.device.type == "cuda":
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                return self._forward(in_idx, attention_mask, document_ids, position_ids)
-        return self._forward(in_idx, attention_mask, document_ids, position_ids)
+                return self._forward(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
+        return self._forward(in_idx, attention_mask, document_ids, position_ids, return_hidden=return_hidden)
 
-    def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None):
+    def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False):
         batch_size, seq_len = in_idx.shape
         if seq_len > self.pos_emb.num_embeddings:
             raise ValueError("Input sequence exceeds the model context length")
@@ -58,6 +58,8 @@ class GPTModel(torch.nn.Module):
             x = block(x, attention_mask=seq_meta.attention_mask,
                       document_ids=seq_meta.document_ids, seq_meta=seq_meta)
         x = self.final_norm(x)
+        if return_hidden:
+            return x
         logits = self.out_head(x)
         return logits
     
