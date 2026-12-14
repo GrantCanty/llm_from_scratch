@@ -176,15 +176,25 @@ def _():
 @app.cell
 def _(EXPERIMENTS, deepcopy):
     def resolve_experiments(specs):
+        allowed_keys = {"name", "parent", "params"}
         by_name = {}
         resolved = []
         for spec in specs:
             name = spec["name"]
+            unknown = set(spec) - allowed_keys
+            if unknown:
+                raise ValueError(
+                    f"Experiment {name!r} has unknown top-level key(s) {sorted(unknown)}; "
+                    "put training overrides inside 'params': {...}."
+                )
             if name in by_name:
                 raise ValueError(f"Duplicate experiment name: {name!r}")
+            raw_params = spec.get("params", {})
+            if not isinstance(raw_params, dict):
+                raise ValueError(f"Experiment {name!r} 'params' must be a dict.")
             parent = spec.get("parent")
             if parent is None:
-                params = deepcopy(spec.get("params", {}))
+                params = deepcopy(raw_params)
                 root = name
             else:
                 if parent not in by_name:
@@ -193,7 +203,7 @@ def _(EXPERIMENTS, deepcopy):
                         "which must be defined earlier in EXPERIMENTS."
                     )
                 params = deepcopy(by_name[parent]["params"])
-                params.update(deepcopy(spec.get("params", {})))
+                params.update(deepcopy(raw_params))
                 root = by_name[parent]["root"]
             entry = {"name": name, "parent": parent, "root": root, "params": params}
             by_name[name] = entry
@@ -424,7 +434,7 @@ def _(
             "experiments": [],
         }
 
-    def _build_train_kwargs(exp_params):
+    def _build_train_kwargs(exp_name, exp_params):
         p = deepcopy(exp_params)
         lr_decay = p.get("lr_decay", "cosine")
         warmup_tokens = int(p.get("warmup_tokens", 0))
@@ -437,6 +447,16 @@ def _(
         else:
             decay_tokens = 0
         p.pop("cooldown_tokens", None)
+        eff_max_tokens = p.pop("max_tokens", _max_tokens)
+        eff_max_tokens = int(eff_max_tokens) if eff_max_tokens else None
+        schedule_horizon = max(decay_tokens, warmup_tokens + sustain_tokens)
+        if eff_max_tokens is not None and schedule_horizon > eff_max_tokens:
+            raise ValueError(
+                f"Experiment {exp_name!r} schedule spans {schedule_horizon:,} tokens "
+                f"(warmup={warmup_tokens:,}, sustain={sustain_tokens:,}, decay_end={decay_tokens:,}), "
+                f"which exceeds max_tokens={eff_max_tokens:,}. Increase max_tokens_per_run (or set to 0) "
+                "or shorten the schedule."
+            )
         kwargs = {
             "num_epochs": 1,
             "eval_tokens": int(p.pop("eval_tokens", _s["eval_tokens"])),
@@ -444,7 +464,7 @@ def _(
             "drop_rate": float(p.pop("drop_rate", _s["drop_rate"])),
             "accumulation_steps": int(p.pop("accumulation_steps", _s["accumulation_steps"])),
             "update_norm_interval": int(p.pop("update_norm_interval", _s["update_norm_interval"])),
-            "max_tokens": _max_tokens,
+            "max_tokens": eff_max_tokens,
             "lr_decay": lr_decay,
             "warmup_tokens": warmup_tokens,
             "lr_sustain_tokens": sustain_tokens,
@@ -464,6 +484,11 @@ def _(
             min_lr_ratio=kwargs["min_lr_ratio"],
         )
         return kwargs
+
+    _planned_kwargs = {
+        _exp["name"]: _build_train_kwargs(_exp["name"], _exp["params"])
+        for _exp in resolved_experiments
+    }
 
     _existing_by_name = {entry["name"]: entry for entry in grid_results["experiments"]}
     _total_jobs = len(resolved_experiments) * _runs
@@ -485,7 +510,7 @@ def _(
             r["run_index"] for r in _exp_entry["runs"]
             if r.get("status", "complete") in ("complete", "diverged")
         }
-        _train_kwargs = _build_train_kwargs(_exp["params"])
+        _train_kwargs = _planned_kwargs[_exp["name"]]
 
         for _r in range(_runs):
             _job_idx += 1
