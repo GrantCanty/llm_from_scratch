@@ -170,3 +170,52 @@ def install_fa4():
     fa4 = importlib.import_module("torch-cuda")
     print("Loaded:", fa4.__file__)
     return fa4
+
+
+def install_liger():
+    """Install liger-kernel with --no-deps so PyTorch's pinned Triton is preserved."""
+    from pathlib import Path
+    import importlib
+    import shutil
+    import subprocess
+    import sys
+
+    try:
+        return importlib.import_module("liger_kernel")
+    except ImportError:
+        pass
+
+    libs = Path("/tmp/py-libs")
+    cache = Path("/tmp/pip-cache")
+    libs.mkdir(exist_ok=True)
+    cache.mkdir(exist_ok=True)
+
+    if str(libs) not in sys.path:
+        sys.path.insert(0, str(libs))
+    importlib.invalidate_caches()
+    try:
+        return importlib.import_module("liger_kernel")
+    except ImportError:
+        pass
+
+    # Install with --no-deps so liger-kernel does not upgrade Triton past PyTorch's version.
+    uv = shutil.which("uv")
+    if uv is not None:
+        cmd = [
+            uv, "pip", "install", "--no-deps",
+            "--python", sys.executable, "--target", str(libs),
+            "liger-kernel",
+        ]
+    else:
+        cmd = [
+            sys.executable, "-m", "pip", "install", "--no-deps",
+            "--cache-dir", str(cache), "--target", str(libs),
+            "liger-kernel",
+        ]
+    subprocess.run(cmd, check=True)
+    importlib.invalidate_caches()
+    liger = importlib.import_module("liger_kernel")
+    from . import utils as _utils
+    _utils._LIGER_CE_CACHE = None
+    print("Loaded liger_kernel (--no-deps):", liger.__file__)
+    return liger

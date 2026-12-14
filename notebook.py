@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "marimo>=0.26.1", "torch", "datasets", "huggingface_hub",
-#     "tiktoken", "numpy", "matplotlib", "liger-kernel",
+#     "tiktoken", "numpy", "matplotlib",
 # ]
 # ///
 
@@ -81,7 +81,7 @@ def _(code_repo):
     from decoder.source_cache import load_cached_source, check_split_overlap
     from decoder.streaming import ShuffledRowGroupLoader
     from decoder.automatic_checkpoints import AutomaticCheckpointer
-    from decoder.molab_runtime import install_fa4
+    from decoder.molab_runtime import install_fa4, install_liger
     from decoder.tokenizers import ByteTokenizer
     from decoder.utils import calc_metrics_loader
     from decoder.schedules import LearningRateSchedule
@@ -93,7 +93,7 @@ def _(code_repo):
         ByteTokenizer, calc_metrics_loader, LearningRateSchedule,
         evaluate_split, write_run_metrics, upload_run, load_cached_source,
         check_split_overlap, ShuffledRowGroupLoader, AutomaticCheckpointer,
-        install_fa4, save_training_figures, checkpoint_summary,
+        install_fa4, install_liger, save_training_figures, checkpoint_summary,
         continuation_checkpoint,
     )
 
@@ -261,9 +261,9 @@ def _(mo, mode, selected_checkpoint):
             "eval_tokens": mo.ui.number(start=0, value=1_000_000, label="Evaluate every N scored tokens; 0 disables periodic eval (fresh only)"),
             "eval_iter": mo.ui.number(start=1, value=1, label="Batches per evaluation (fresh only)"),
             "ce_chunk_size": mo.ui.dropdown(
-                options=["fused (liger)", "4096", "8192", "16384", "32768", "0 (off)"],
-                value="fused (liger)",
-                label="Cross-entropy mode (fused = lowest VRAM + max speed, 0 = unchunked) (fresh only)",
+                options=["4096", "8192", "16384", "32768", "0 (off)", "fused (liger)"],
+                value="4096",
+                label="Cross-entropy mode (4096 = low VRAM, 0 = unchunked max speed) (fresh only)",
             ),
             "accumulation_steps": mo.ui.number(start=1, value=1, label="Gradient accumulation (fresh only)"),
         }
@@ -515,8 +515,10 @@ def _(mo, run_plan, train_loader):
 
 
 @app.cell
-def _(install_fa4, run_plan):
+def _(install_fa4, install_liger, run_plan, torch):
     fa4 = install_fa4() if run_plan["config"].get("attention_backend") == "fa4" else None
+    if run_plan["training"].get("ce_chunk_size") == "fused" and torch.cuda.is_available():
+        install_liger()
     return (fa4,)
 
 

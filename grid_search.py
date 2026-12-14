@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "marimo>=0.26.1", "torch", "datasets", "huggingface_hub",
-#     "tiktoken", "numpy", "matplotlib", "liger-kernel",
+#     "tiktoken", "numpy", "matplotlib",
 # ]
 # ///
 
@@ -80,7 +80,7 @@ def _(code_repo):
             "Commit and push your changes before running in Molab."
         )
     from decoder import Decoder
-    from decoder.molab_runtime import install_fa4
+    from decoder.molab_runtime import install_fa4, install_liger
     from decoder.packing import CausalLMCollator, PACKING_SCHEMA_VERSION, pack_dataset
     from decoder.schedules import LearningRateSchedule
     from decoder.source_cache import check_split_overlap, load_cached_source
@@ -91,7 +91,7 @@ def _(code_repo):
     return (
         ByteTokenizer, CausalLMCollator, Decoder, LearningRateSchedule,
         PACKING_SCHEMA_VERSION, ShuffledRowGroupLoader, release_arrow_memory,
-        check_split_overlap, evaluate_split, install_fa4, load_cached_source,
+        check_split_overlap, evaluate_split, install_fa4, install_liger, load_cached_source,
         pack_dataset, write_run_metrics,
     )
 
@@ -271,9 +271,9 @@ def _(Path, json, load_setup_path, mo, resolved_experiments):
         "batch_size": mo.ui.number(start=1, value=_get("batch_size", 64), label="Microbatch size"),
         "accumulation_steps": mo.ui.number(start=1, value=_get("accumulation_steps", 1), label="Gradient accumulation steps"),
         "ce_chunk_size": mo.ui.dropdown(
-            options=["fused (liger)", "4096", "8192", "16384", "32768", "0 (off)"],
-            value=str(_get("ce_chunk_size", "fused (liger)")),
-            label="Cross-entropy mode (fused = lowest VRAM + max speed, 0 = unchunked)",
+            options=["4096", "8192", "16384", "32768", "0 (off)", "fused (liger)"],
+            value=str(_get("ce_chunk_size", "4096")),
+            label="Cross-entropy mode (4096 = low VRAM, 0 = unchunked max speed)",
         ),
         "drop_rate": mo.ui.number(start=0, stop=0.99, step=0.01, value=_get("drop_rate", 0.1), label="Dropout"),
         "eval_tokens": mo.ui.number(start=1, value=_get("eval_tokens", 5_000_000), label="Evaluate every N scored tokens"),
@@ -306,7 +306,7 @@ def _(
     ByteTokenizer, CausalLMCollator, DataLoader, Decoder,
     LearningRateSchedule, PACKING_SCHEMA_VERSION, Path,
     ShuffledRowGroupLoader, check_split_overlap, code_revision, datetime,
-    deepcopy, evaluate_split, gc, hub, install_fa4, json, mo, pack_dataset,
+    deepcopy, evaluate_split, gc, hub, install_fa4, install_liger, json, mo, pack_dataset,
     release_arrow_memory, resolved_experiments, settings, tiktoken, torch,
     version, write_run_metrics,
 ):
@@ -505,6 +505,8 @@ def _(
         _exp["name"]: _build_train_kwargs(_exp["name"], _exp["params"])
         for _exp in resolved_experiments
     }
+    if torch.cuda.is_available() and any(kw.get("ce_chunk_size") == "fused" for kw in _planned_kwargs.values()):
+        install_liger()
 
     _existing_by_name = {entry["name"]: entry for entry in grid_results["experiments"]}
     _total_jobs = len(resolved_experiments) * _runs
