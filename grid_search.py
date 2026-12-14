@@ -443,7 +443,13 @@ def _(
             decay_tokens = int(p["decay_tokens"])
         elif lr_decay == "cosine":
             cooldown_tokens = int(p.get("cooldown_tokens", 0))
-            decay_tokens = (warmup_tokens + sustain_tokens + cooldown_tokens) if cooldown_tokens > 0 else 0
+            if cooldown_tokens > 0:
+                decay_tokens = warmup_tokens + sustain_tokens + cooldown_tokens
+            else:
+                # No cooldown requested: run constant LR after warmup.
+                lr_decay = "constant"
+                sustain_tokens = 0
+                decay_tokens = 0
         else:
             decay_tokens = 0
         p.pop("cooldown_tokens", None)
