@@ -125,39 +125,19 @@ def _():
     # Use cooldown_tokens for convenience: decay_tokens is computed automatically as
     # warmup_tokens + lr_sustain_tokens + cooldown_tokens (when lr_decay == "cosine").
     EXPERIMENTS = [
+        # 1) Top winner from run_1: AdamW=8e-4, Muon=1.6e-3 (2x)
         {
-            "name": "base_adamw",
-            "parent": None,
-            "params": {
-                "optimizer_type": "adamw",
-                "learning_rate": 0.00085,
-                "weight_decay": 0.1,
-                "lr_decay": "cosine",
-                "warmup_tokens": 6_500_000,
-                "lr_sustain_tokens": 40_000_000,
-                "cooldown_tokens": 0,
-                "min_lr_ratio": 0.1,
-                "adaptive_clip": True,
-                "clip_multiplier": 2.0,
-            },
-        },
-        {
-            "name": "base_adamw_+15pct_lr",
-            "parent": "base_adamw",
-            "params": {"learning_rate": 0.00085 * 1.15},
-        },
-        {
-            "name": "base_muon",
+            "name": "high_muon_2x_warmup_0",
             "parent": None,
             "params": {
                 "optimizer_type": "muon",
-                "learning_rate": 0.00085,
-                "muon_learning_rate": 0.0017,
+                "learning_rate": 0.0008,
+                "muon_learning_rate": 0.0016,
                 "muon_weight_decay": 0.1,
                 "weight_decay": 0.1,
                 "lr_decay": "cosine",
-                "warmup_tokens": 6_500_000,
-                "lr_sustain_tokens": 40_000_000,
+                "warmup_tokens": 0,
+                "lr_sustain_tokens": 0,
                 "cooldown_tokens": 0,
                 "min_lr_ratio": 0.1,
                 "adaptive_clip": True,
@@ -165,9 +145,159 @@ def _():
             },
         },
         {
-            "name": "base_muon_2x_lr",
-            "parent": "base_muon",
-            "params": {"muon_learning_rate": 0.0024},
+            "name": "high_muon_2x_warmup_1.5M",
+            "parent": "high_muon_2x_warmup_0",
+            "params": {"warmup_tokens": 1_500_000},
+        },
+        {
+            "name": "high_muon_2x_warmup_3M",
+            "parent": "high_muon_2x_warmup_0",
+            "params": {"warmup_tokens": 3_000_000},
+        },
+        {
+            "name": "high_muon_2x_warmup_6M",
+            "parent": "high_muon_2x_warmup_0",
+            "params": {"warmup_tokens": 6_000_000},
+        },
+
+        # 2) Close #2 from run_1: AdamW=8e-4, Muon=1.2e-3 (1.5x)
+        {
+            "name": "high_muon_1.5x_warmup_0",
+            "parent": None,
+            "params": {
+                "optimizer_type": "muon",
+                "learning_rate": 0.0008,
+                "muon_learning_rate": 0.0012,
+                "muon_weight_decay": 0.1,
+                "weight_decay": 0.1,
+                "lr_decay": "cosine",
+                "warmup_tokens": 0,
+                "lr_sustain_tokens": 0,
+                "cooldown_tokens": 0,
+                "min_lr_ratio": 0.1,
+                "adaptive_clip": True,
+                "clip_multiplier": 2.0,
+            },
+        },
+        {
+            "name": "high_muon_1.5x_warmup_1.5M",
+            "parent": "high_muon_1.5x_warmup_0",
+            "params": {"warmup_tokens": 1_500_000},
+        },
+        {
+            "name": "high_muon_1.5x_warmup_3M",
+            "parent": "high_muon_1.5x_warmup_0",
+            "params": {"warmup_tokens": 3_000_000},
+        },
+        {
+            "name": "high_muon_1.5x_warmup_6M",
+            "parent": "high_muon_1.5x_warmup_0",
+            "params": {"warmup_tokens": 6_000_000},
+        },
+
+        # 3) #3 from run_1: AdamW=6e-4, Muon=1.5e-3 (2.5x)
+        {
+            "name": "mid_muon_2.5x_warmup_0",
+            "parent": None,
+            "params": {
+                "optimizer_type": "muon",
+                "learning_rate": 0.0006,
+                "muon_learning_rate": 0.0015,
+                "muon_weight_decay": 0.1,
+                "weight_decay": 0.1,
+                "lr_decay": "cosine",
+                "warmup_tokens": 0,
+                "lr_sustain_tokens": 0,
+                "cooldown_tokens": 0,
+                "min_lr_ratio": 0.1,
+                "adaptive_clip": True,
+                "clip_multiplier": 2.0,
+            },
+        },
+        {
+            "name": "mid_muon_2.5x_warmup_1.5M",
+            "parent": "mid_muon_2.5x_warmup_0",
+            "params": {"warmup_tokens": 1_500_000},
+        },
+        {
+            "name": "mid_muon_2.5x_warmup_3M",
+            "parent": "mid_muon_2.5x_warmup_0",
+            "params": {"warmup_tokens": 3_000_000},
+        },
+        {
+            "name": "mid_muon_2.5x_warmup_6M",
+            "parent": "mid_muon_2.5x_warmup_0",
+            "params": {"warmup_tokens": 6_000_000},
+        },
+
+        # 4) #4 from run_1: AdamW=8e-4, Muon=2.0e-3 (2.5x)
+        {
+            "name": "high_muon_2.5x_warmup_0",
+            "parent": None,
+            "params": {
+                "optimizer_type": "muon",
+                "learning_rate": 0.0008,
+                "muon_learning_rate": 0.0020,
+                "muon_weight_decay": 0.1,
+                "weight_decay": 0.1,
+                "lr_decay": "cosine",
+                "warmup_tokens": 0,
+                "lr_sustain_tokens": 0,
+                "cooldown_tokens": 0,
+                "min_lr_ratio": 0.1,
+                "adaptive_clip": True,
+                "clip_multiplier": 2.0,
+            },
+        },
+        {
+            "name": "high_muon_2.5x_warmup_1.5M",
+            "parent": "high_muon_2.5x_warmup_0",
+            "params": {"warmup_tokens": 1_500_000},
+        },
+        {
+            "name": "high_muon_2.5x_warmup_3M",
+            "parent": "high_muon_2.5x_warmup_0",
+            "params": {"warmup_tokens": 3_000_000},
+        },
+        {
+            "name": "high_muon_2.5x_warmup_6M",
+            "parent": "high_muon_2.5x_warmup_0",
+            "params": {"warmup_tokens": 6_000_000},
+        },
+
+        # 5) #5 from run_1: AdamW=6e-4, Muon=1.2e-3 (2x)
+        {
+            "name": "mid_muon_2x_warmup_0",
+            "parent": None,
+            "params": {
+                "optimizer_type": "muon",
+                "learning_rate": 0.0006,
+                "muon_learning_rate": 0.0012,
+                "muon_weight_decay": 0.1,
+                "weight_decay": 0.1,
+                "lr_decay": "cosine",
+                "warmup_tokens": 0,
+                "lr_sustain_tokens": 0,
+                "cooldown_tokens": 0,
+                "min_lr_ratio": 0.1,
+                "adaptive_clip": True,
+                "clip_multiplier": 2.0,
+            },
+        },
+        {
+            "name": "mid_muon_2x_warmup_1.5M",
+            "parent": "mid_muon_2x_warmup_0",
+            "params": {"warmup_tokens": 1_500_000},
+        },
+        {
+            "name": "mid_muon_2x_warmup_3M",
+            "parent": "mid_muon_2x_warmup_0",
+            "params": {"warmup_tokens": 3_000_000},
+        },
+        {
+            "name": "mid_muon_2x_warmup_6M",
+            "parent": "mid_muon_2x_warmup_0",
+            "params": {"warmup_tokens": 6_000_000},
         },
     ]
     return (EXPERIMENTS,)
