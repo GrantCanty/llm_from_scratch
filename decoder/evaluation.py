@@ -15,8 +15,8 @@ def evaluate_bpb(model, texts, tokenizer):
     Use EOT as a start token and score only text targets. Long documents use
     overlapping windows with a stride of half the context length.
     """
-    context_length = model.pos_emb.num_embeddings
-    device = model.pos_emb.weight.device
+    context_length = getattr(model, "context_length", None) or model.pos_emb.num_embeddings
+    device = model.tok_emb.weight.device if hasattr(model, "tok_emb") else next(model.parameters()).device
     stride = max(1, context_length // 2)
     encode = getattr(tokenizer, "encode_ordinary", tokenizer.encode)
     total_bytes = 0

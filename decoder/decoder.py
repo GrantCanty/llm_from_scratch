@@ -12,7 +12,8 @@ from .checkpoint import (cpu_snapshot, atomic_save, rng_state, restore_rng_state
 
 class Decoder():
     def __init__(self, n_layers=12, emb_dim = 768, n_heads=12, context_length = 256, seed=123,
-                 attention_backend="sdpa", flash_attn_func=None, flash_attn_varlen_func=None, vocab_size = 50257):
+                 attention_backend="sdpa", flash_attn_func=None, flash_attn_varlen_func=None, vocab_size = 50257,
+                 norm_type="layernorm", pos_encoding="learned", rope_theta=10000.0, qkv_bias=True):
         self.seed = seed
 
         self.GPT_CONFIG = {
@@ -22,10 +23,13 @@ class Decoder():
             "n_heads": n_heads,
             "n_layers": n_layers,
             "drop_rate": 0.1,
-            "qkv_bias": True,
+            "qkv_bias": qkv_bias,
             "attention_backend": attention_backend,
             "flash_attn_func": flash_attn_func,
             "flash_attn_varlen_func": flash_attn_varlen_func,
+            "norm_type": norm_type,
+            "pos_encoding": pos_encoding,
+            "rope_theta": rope_theta,
         }
 
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.mps.is_available() else 'cpu')

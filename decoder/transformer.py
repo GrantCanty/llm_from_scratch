@@ -15,16 +15,19 @@ class TransformerBlock(torch.nn.Module):
             qkv_bias=cfg['qkv_bias'],
             attention_backend=cfg.get('attention_backend', 'sdpa'),
             flash_attn_func=cfg.get('flash_attn_func'),
-            flash_attn_varlen_func=cfg.get('flash_attn_varlen_func'))
+            flash_attn_varlen_func=cfg.get('flash_attn_varlen_func'),
+            use_rope=(cfg.get('pos_encoding', 'learned') == 'rope'),
+            rope_theta=cfg.get('rope_theta', 10000.0))
         self.ff = model.FeedForward(cfg)
-        self.norm1 = model.LayerNorm(cfg['emb_dim'])
-        self.norm2 = model.LayerNorm(cfg['emb_dim'])
+        self.norm1 = model.build_norm(cfg)
+        self.norm2 = model.build_norm(cfg)
         self.drop_shortcut = torch.nn.Dropout(cfg['drop_rate'])
     
-    def forward(self, x, attention_mask=None, document_ids=None, seq_meta=None):
+    def forward(self, x, attention_mask=None, document_ids=None, seq_meta=None, position_ids=None):
         shortcut = x
         x = self.norm1(x)
-        x = self.att(x, attention_mask=attention_mask, document_ids=document_ids, seq_meta=seq_meta)
+        x = self.att(x, attention_mask=attention_mask, document_ids=document_ids,
+                     seq_meta=seq_meta, position_ids=position_ids)
         x = self.drop_shortcut(x)
         x = x + shortcut
 

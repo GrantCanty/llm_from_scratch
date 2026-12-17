@@ -19,12 +19,19 @@ class GPTModel(torch.nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.attention_backend = cfg.get("attention_backend", "sdpa")
+        self.context_length = cfg['context_length']
+        self.pos_encoding = cfg.get("pos_encoding", "learned")
+        if self.pos_encoding not in ("learned", "rope"):
+            raise ValueError(f"Unsupported pos_encoding: {self.pos_encoding!r} (expected 'learned' or 'rope')")
         self.tok_emb = torch.nn.Embedding(cfg['vocab_size'], cfg['emb_dim'])
-        self.pos_emb = torch.nn.Embedding(cfg['context_length'], cfg['emb_dim'])
+        self.pos_emb = (
+            torch.nn.Embedding(cfg['context_length'], cfg['emb_dim'])
+            if self.pos_encoding == "learned" else None
+        )
         self.drop_emb = torch.nn.Dropout(0)
         self.trf_blocks = torch.nn.Sequential(
             *[transformer.TransformerBlock(cfg) for _ in range(cfg['n_layers'])])
-        self.final_norm = LayerNorm(cfg['emb_dim'])
+        self.final_norm = build_norm(cfg)
         self.out_head = torch.nn.Linear(
             cfg['emb_dim'], cfg['vocab_size'], bias=False
         )
@@ -50,7 +57,7 @@ class GPTModel(torch.nn.Module):
 
     def _forward(self, in_idx, attention_mask=None, document_ids=None, position_ids=None, return_hidden=False, seq_meta=None):
         batch_size, seq_len = in_idx.shape
-        if seq_len > self.pos_emb.num_embeddings:
+        if seq_len > self.context_length:
             raise ValueError("Input sequence exceeds the model context length")
         if seq_meta is None:
             from .packed_metadata import build_packed_metadata
@@ -58,9 +65,9 @@ class GPTModel(torch.nn.Module):
                 in_idx, attention_mask=attention_mask,
                 document_ids=document_ids, position_ids=position_ids,
             )
-        tok_embeds = self.tok_emb(in_idx)
-        pos_embeds = self.pos_emb(seq_meta.position_ids)
-        x = tok_embeds + pos_embeds
+        x = self.tok_emb(in_idx)
+        if self.pos_emb is not None:
+            x = x + self.pos_emb(seq_meta.position_ids)
         x = self.drop_emb(x)
         for block in self.trf_blocks:
             x = block(x, attention_mask=seq_meta.attention_mask,
@@ -87,6 +94,23 @@ class LayerNorm(torch.nn.LayerNorm):
                     state_dict[new_key] = state_dict[old_key]
                 del state_dict[old_key]
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class RMSNorm(torch.nn.RMSNorm):
+    """Native RMSNorm over the last embedding dimension."""
+
+    def __init__(self, emb_dim, eps=1e-6):
+        super().__init__(emb_dim, eps=eps)
+
+
+def build_norm(cfg):
+    """Construct the configured normalization layer for a block or final norm."""
+    norm_type = cfg.get("norm_type", "layernorm")
+    if norm_type == "layernorm":
+        return LayerNorm(cfg["emb_dim"])
+    if norm_type == "rmsnorm":
+        return RMSNorm(cfg["emb_dim"], eps=cfg.get("norm_eps", 1e-6))
+    raise ValueError(f"Unsupported norm_type: {norm_type!r} (expected 'layernorm' or 'rmsnorm')")
 
 
 class GELU(torch.nn.GELU):
@@ -517,7 +541,7 @@ def evaluate_model(model, train_loader, val_loader, device, eval_iter, ce_chunk_
 
 def generate_and_print_sample(model, tokenizer, device, start_context, max_new_tokens=15, top_k=25, temperature=1):
     model.eval()
-    context_size = model.pos_emb.weight.shape[0]
+    context_size = getattr(model, "context_length", None) or model.pos_emb.weight.shape[0]
     encoded = utils.text_to_token_ids(start_context, tokenizer).to(device)
     with torch.no_grad():
         token_ids = utils.generate_text_simple(

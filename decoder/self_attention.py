@@ -1,3 +1,4 @@
+import math
 import torch
 
 _COMPILED_FLEX_ATTENTION = None
@@ -95,9 +96,54 @@ class MultiHeadedAttentionWrapper(torch.nn.Module):
         return torch.cat([head(x) for head in self.heads], dim=-1)
 
 
+def _rotate_half(x):
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+class RotaryEmbedding(torch.nn.Module):
+    """Precomputed NeoX-style rotary position embeddings for (B, T, H, D) tensors."""
+
+    def __init__(self, head_dim, context_len, theta=10000.0):
+        super().__init__()
+        if head_dim % 2 != 0:
+            raise ValueError(f"RoPE requires an even head_dim, got {head_dim}")
+        if isinstance(theta, bool) or not isinstance(theta, (int, float)) or not math.isfinite(theta) or theta <= 0:
+            raise ValueError(f"rope_theta must be a positive finite number, got {theta!r}")
+        inv_freq = 1.0 / (float(theta) ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        t = torch.arange(context_len, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        self.register_buffer("cos_cached", emb.cos(), persistent=False)
+        self.register_buffer("sin_cached", emb.sin(), persistent=False)
+
+    def forward(self, queries, keys, position_ids=None):
+        num_tokens = queries.size(1)
+        if position_ids is None:
+            cos = self.cos_cached[:num_tokens].unsqueeze(0).unsqueeze(2)
+            sin = self.sin_cached[:num_tokens].unsqueeze(0).unsqueeze(2)
+        elif position_ids.ndim == 1:
+            cos = self.cos_cached[position_ids].unsqueeze(0).unsqueeze(2)
+            sin = self.sin_cached[position_ids].unsqueeze(0).unsqueeze(2)
+        elif position_ids.ndim == 2:
+            cos = self.cos_cached[position_ids].unsqueeze(2)
+            sin = self.sin_cached[position_ids].unsqueeze(2)
+        else:
+            raise ValueError("position_ids must be 1D or 2D")
+        work_dtype = torch.float32 if queries.dtype in (torch.float16, torch.bfloat16) else queries.dtype
+        cos = cos.to(work_dtype)
+        sin = sin.to(work_dtype)
+        q_work = queries.to(work_dtype)
+        k_work = keys.to(work_dtype)
+        q_rot = (q_work * cos + _rotate_half(q_work) * sin).to(queries.dtype)
+        k_rot = (k_work * cos + _rotate_half(k_work) * sin).to(keys.dtype)
+        return q_rot, k_rot
+
+
 class MultiHeadedAttention(torch.nn.Module):
     def __init__(self, d_in, d_out, context_len, dropout, num_heads, qkv_bias=False,
-                 attention_backend="sdpa", flash_attn_func=None, flash_attn_varlen_func=None):
+                 attention_backend="sdpa", flash_attn_func=None, flash_attn_varlen_func=None,
+                 use_rope=False, rope_theta=10000.0):
         super().__init__()
         assert d_out % num_heads == 0, "d_out must be divisible by num_heads"
 
@@ -116,12 +162,13 @@ class MultiHeadedAttention(torch.nn.Module):
         self.W_value = torch.nn.Linear(d_in, d_out, bias=qkv_bias)
         self.out_proj = torch.nn.Linear(d_out, d_out)
         self.dropout = torch.nn.Dropout(dropout)
+        self.rotary_emb = RotaryEmbedding(self.head_dim, context_len, theta=rope_theta) if use_rope else None
         self.register_buffer(
             'mask',
             torch.tril(torch.ones(context_len, context_len), diagonal=0)
         )
     
-    def forward(self, x, attention_mask=None, document_ids=None, seq_meta=None):
+    def forward(self, x, attention_mask=None, document_ids=None, seq_meta=None, position_ids=None):
         b, num_tokens, d_in = x.shape
         keys = self.W_key(x)
         queries = self.W_query(x)
@@ -133,6 +180,11 @@ class MultiHeadedAttention(torch.nn.Module):
 
         if num_tokens > self.mask.size(0):
             raise ValueError("Input sequence exceeds the attention context length")
+        if self.rotary_emb is not None:
+            rope_pos = seq_meta.position_ids if seq_meta is not None else position_ids
+            if rope_pos is not None:
+                rope_pos = rope_pos.to(x.device)
+            queries, keys = self.rotary_emb(queries, keys, position_ids=rope_pos)
         if seq_meta is not None:
             valid_keys = seq_meta.attention_mask
             document_ids = seq_meta.document_ids

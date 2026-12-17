@@ -116,8 +116,9 @@ def calc_loss_batch(input_batch, target_batch, model, device, attention_mask=Non
 
     if position_ids is not None:
         positions = _to_device(position_ids, device)
-        counts = torch.zeros(model.pos_emb.num_embeddings, dtype=torch.long, device=device)
-        loss_sums = torch.zeros(model.pos_emb.num_embeddings, device=device)
+        context_length = getattr(model, "context_length", None) or model.pos_emb.num_embeddings
+        counts = torch.zeros(context_length, dtype=torch.long, device=device)
+        loss_sums = torch.zeros(context_length, device=device)
         counts.scatter_add_(0, positions.flatten(), valid.long().flatten())
         loss_sums.scatter_add_(0, positions.flatten(), token_losses.flatten())
     loss = token_losses.sum() / valid.sum().clamp_min(1)
@@ -141,7 +142,7 @@ def calc_loss_loader(data_loader, model, device, num_batches=None, ce_chunk_size
 def calc_metrics_loader(data_loader, model, device, num_batches=None, ce_chunk_size=_CE_CHUNK_SIZE):
     """Calculate token-weighted loss and accuracy; caller selects eval mode."""
     total_loss, total_correct, total_tokens = 0.0, 0, 0
-    context_length = model.pos_emb.num_embeddings
+    context_length = getattr(model, "context_length", None) or model.pos_emb.num_embeddings
 
     pos_loss_sums = torch.zeros(context_length, device=device)
     pos_counts = torch.zeros(context_length, dtype=torch.long, device=device)
